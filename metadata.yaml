@@ -5,4 +5,5 @@ short_desc: 模块化换装、拼图参考与拍照扩展
 version: 1.0.0
 author: exneverbur
 repo: https://github.com/exneverbur/astrbot_plugin_solis_wardrobe
+category: entertainment
 astrbot_version: ">=4.20.0"
