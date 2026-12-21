@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>虚拟世界: 魔法衣橱 · Atelier Lookbook</title>
+    <link rel="stylesheet" href="./css/atelier.css" />
+  </head>
+  <body>
+    <!-- Optional Secondary Password Gate (shown only when web_password is configured) -->
+    <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <div class="auth-card">
+        <p class="eyebrow">SOLIS ATELIER · 访问验证</p>
+        <h1 id="auth-title" class="serif-title">虚拟世界: 魔法衣橱</h1>
+        <p class="auth-desc">本工作台已启用独立访问保护，请验证访问口令以进入私人衣橱与摄影棚。</p>
+        <div class="auth-form">
+          <input id="auth-password-input" type="password" placeholder="请输入访问密码" autocomplete="current-password" />
+          <button id="auth-submit-btn" class="btn btn-primary" type="button">验证并进入</button>
+        </div>
+        <p id="auth-error" class="form-error hidden"></p>
+      </div>
+    </div>
+
+    <!-- Main Editorial Shell -->
+    <div id="app-shell" class="app-shell hidden">
+      <header class="topbar">
+        <div class="brand-lockup">
+          <span class="brand-kicker">SOLIS ATELIER · COLLECTION EDITION</span>
+          <div class="brand-row">
+            <h1 class="brand-title">虚拟世界: 魔法衣橱</h1>
+            <span id="solis-link-badge" class="status-pill status-muted">检测联动状态</span>
+          </div>
+        </div>
+
+        <nav id="main-nav" class="main-nav" aria-label="主导航">
+          <button class="nav-btn active" data-tab="lookbook" type="button">
+            <span class="nav-index">01</span>
+            <span>套装画册</span>
+          </button>
+          <button class="nav-btn" data-tab="atelier" type="button">
+            <span class="nav-index">02</span>
+            <span>搭配工坊</span>
+          </button>
+          <button class="nav-btn" data-tab="wardrobe" type="button">
+            <span class="nav-index">03</span>
+            <span>衣橱典藏</span>
+          </button>
+          <button class="nav-btn" data-tab="journal" type="button">
+            <span class="nav-index">04</span>
+            <span>影像志</span>
+          </button>
+          <button class="nav-btn" data-tab="settings" type="button">
+            <span class="nav-index">05</span>
+            <span>系统配置</span>
+          </button>
+        </nav>
+
+        <div class="topbar-meta">
+          <button id="btn-start-tour" class="btn btn-sm btn-tour" type="button">新手引导</button>
+          <div class="active-mini" id="topbar-active-summary">
+            <span class="meta-label">当前穿着</span>
+            <span class="meta-value" id="topbar-outfit-name">尚未设定</span>
+          </div>
+        </div>
+      </header>
+
+      <main id="workspace-main" class="workspace-main">
+        <!-- View 1: Collection Lookbook (Default Hero Home) -->
+        <section id="view-lookbook" class="view-panel active"></section>
+        <!-- View 2: Styling Studio -->
+        <section id="view-atelier" class="view-panel"></section>
+        <!-- View 3: Wardrobe Archive -->
+        <section id="view-wardrobe" class="view-panel"></section>
+        <!-- View 4: Photo Journal -->
+        <section id="view-journal" class="view-panel"></section>
+        <!-- View 5: Settings Summary -->
+        <section id="view-settings" class="view-panel"></section>
+      </main>
+    </div>
+
+    <!-- Modal Host -->
+    <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div id="modal-sheet" class="modal-sheet"></div>
+    </div>
+
+    <!-- Editorial Lightbox -->
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭画廊">✕</button>
+      <button id="lightbox-prev" class="lightbox-nav prev" type="button" aria-label="上一张">‹</button>
+      <div class="lightbox-stage">
+        <div class="lightbox-media-wrap">
+          <img id="lightbox-img" alt="摄影作品精览" />
+        </div>
+        <aside id="lightbox-meta" class="lightbox-meta"></aside>
+      </div>
+      <button id="lightbox-next" class="lightbox-nav next" type="button" aria-label="下一张">›</button>
+    </div>
+
+    <!-- Editorial Spotlight Tour -->
+    <div id="tour-overlay" class="tour-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="tour-title">
+      <div id="tour-click-shield" class="tour-click-shield"></div>
+      <div id="tour-spotlight" class="tour-spotlight"></div>
+      <aside id="tour-popover" class="tour-popover">
+        <div class="tour-head">
+          <span id="tour-step-badge" class="eyebrow">GUIDE 01 / 07</span>
+          <button id="tour-skip-x" class="tour-x" type="button" aria-label="关闭引导">✕</button>
+        </div>
+        <h3 id="tour-title" class="serif-title"></h3>
+        <p id="tour-desc" class="tour-desc"></p>
+        <div class="tour-progress-track">
+          <div id="tour-progress-bar" class="tour-progress-bar"></div>
+        </div>
+        <div class="tour-footer">
+          <button id="tour-skip-btn" class="btn btn-sm" type="button">跳过引导</button>
+          <div class="tour-nav-group">
+            <button id="tour-prev-btn" class="btn btn-sm" type="button">上一步</button>
+            <button id="tour-next-btn" class="btn btn-sm btn-primary" type="button">下一步</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Global Draggable Generation Task Dock -->
+    <div id="task-dock" class="task-dock hidden" aria-live="polite"></div>
+
+    <!-- Toast Stack -->
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+    <script src="/api/plugin/page/bridge-sdk.js"></script>
+    <script src="./js/01-api-state.js"></script>
+    <script src="./js/02-view-lookbook.js"></script>
+    <script src="./js/03-view-atelier-wardrobe.js"></script>
+    <script src="./js/04-view-settings-modals.js"></script>
+    <script src="./js/05-actions-boot.js"></script>
+    <script src="./js/06-tour.js"></script>
+  </body>
+</html>

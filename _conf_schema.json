@@ -1,0 +1,23 @@
+{
+  "enabled": {
+    "description": "启用插件",
+    "hint": "控制魔法衣橱与摄影扩展的总开关；关闭后不再响应对应指令、工具及世界扩展钩子。",
+    "obvious_hint": true,
+    "type": "bool",
+    "default": true
+  },
+  "web_enabled": {
+    "description": "启用网页工作台",
+    "hint": "在 AstrBot 插件详情页中提供「虚拟世界: 魔法衣橱」可视化工作台；供应商、并发、指令词、人物形象及衣橱均在页面内管理。",
+    "obvious_hint": true,
+    "type": "bool",
+    "default": true
+  },
+  "web_password": {
+    "description": "网页工作台访问密码",
+    "hint": "留空时直接复用 AstrBot 管理端鉴权；设置密码后进入工作台前需额外验证。",
+    "obvious_hint": false,
+    "type": "string",
+    "default": ""
+  }
+}
