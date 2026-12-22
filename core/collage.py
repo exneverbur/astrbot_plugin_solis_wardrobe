@@ -625,17 +625,17 @@ _GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _download_rembg_weights_atomic(
+async def _download_rembg_weights_async(
     model_name: str,
     model_path: Path,
     *,
     proxy: str = "",
     progress_cb: Any = None,
 ) -> None:
-    """Stream-download ONNX weights with proxy / domestic GitHub mirror fallback and atomic rename."""
+    """Stream-download ONNX weights asynchronously via aiohttp with proxy/mirror fallback and atomic rename."""
     import os
-    import urllib.request
     import uuid
+    import aiohttp
 
     base_url = _REMBG_MODEL_URLS.get(model_name)
     if not base_url:
@@ -643,7 +643,6 @@ def _download_rembg_weights_atomic(
     model_path.parent.mkdir(parents=True, exist_ok=True)
     proxy_clean = str(proxy or "").strip()
 
-    # If user explicitly supplied a proxy, try direct via proxy first; otherwise try direct + mirrors
     candidates: list[tuple[str, str, str]] = []
     if proxy_clean:
         candidates.append(("代理直连 GitHub", base_url, proxy_clean))
@@ -652,48 +651,48 @@ def _download_rembg_weights_atomic(
         candidates.append((f"国内镜像 ({prefix.split('/')[2]})", f"{prefix}{base_url}", ""))
 
     errors: list[str] = []
-    for label, url, use_proxy in candidates:
-        tmp_path = model_path.parent / f".{model_name}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            if callable(progress_cb):
-                progress_cb(55, f"尝试通过 {label} 下载 {model_name}.onnx")
-            handlers: list[Any] = []
-            if use_proxy:
-                handlers.append(urllib.request.ProxyHandler({"http": use_proxy, "https": use_proxy}))
-            opener = urllib.request.build_opener(*handlers)
-            req = urllib.request.Request(url, headers={"User-Agent": "SOLIS-Wardrobe/1.1"})
-            with opener.open(req, timeout=45) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                last_pct = 55
-                with tmp_path.open("wb") as fh:
-                    while True:
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if total > 0 and callable(progress_cb):
-                            pct = min(92, 55 + int((downloaded / total) * 37))
-                            if pct > last_pct:
-                                last_pct = pct
-                                mb_done = downloaded / (1024 * 1024)
-                                mb_tot = total / (1024 * 1024)
-                                progress_cb(pct, f"正在下载 {model_name}.onnx（{mb_done:.1f} / {mb_tot:.1f} MB）")
-            if downloaded < 1024 * 1024:
-                raise RuntimeError(f"下载文件体积异常（仅 {downloaded} 字节）")
-            os.replace(tmp_path, model_path)
-            return
-        except Exception as exc:
-            errors.append(f"{label}: {exc}")
+    timeout = aiohttp.ClientTimeout(total=600, sock_connect=25, sock_read=45)
+    headers = {"User-Agent": "SOLIS-Wardrobe/1.2"}
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for label, url, use_proxy in candidates:
+            tmp_path = model_path.parent / f".{model_name}.{uuid.uuid4().hex[:8]}.tmp"
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                if callable(progress_cb):
+                    progress_cb(55, f"尝试通过 {label} 下载 {model_name}.onnx")
+                async with session.get(url, proxy=use_proxy or None) as resp:
+                    if resp.status >= 400:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    last_pct = 55
+                    with tmp_path.open("wb") as fh:
+                        async for chunk in resp.content.iter_chunked(256 * 1024):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            if total > 0 and callable(progress_cb):
+                                pct = min(92, 55 + int((downloaded / total) * 37))
+                                if pct > last_pct:
+                                    last_pct = pct
+                                    mb_done = downloaded / (1024 * 1024)
+                                    mb_tot = total / (1024 * 1024)
+                                    progress_cb(pct, f"正在下载 {model_name}.onnx（{mb_done:.1f} / {mb_tot:.1f} MB）")
+                if downloaded < 1024 * 1024:
+                    raise RuntimeError(f"下载文件体积异常（仅 {downloaded} 字节）")
+                os.replace(tmp_path, model_path)
+                return
+            except Exception as exc:
+                errors.append(f"{label}: {exc}")
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     raise RuntimeError("所有下载线路均失败（" + "；".join(errors[:3]) + "）")
 
 
-def prepare_rembg_model(
+async def prepare_rembg_model_async(
     model_name: str = "isnet-anime",
     *,
     models_dir: Path | str | None = None,
@@ -701,10 +700,10 @@ def prepare_rembg_model(
     force_redownload: bool = False,
     progress_cb: Any = None,
 ) -> dict[str, Any]:
-    """Explicitly install optional ``onnxruntime`` (if missing) and download ONNX weights ONLY after user confirmation."""
+    """Asynchronously install optional ``onnxruntime`` (if missing) and download ONNX weights after user confirmation."""
+    import asyncio
     import importlib
     import shutil
-    import subprocess
     import sys
 
     def _report(pct: int, stage: str) -> None:
@@ -720,7 +719,7 @@ def prepare_rembg_model(
     installed_now = False
 
     if not status["installed"]:
-        _report(18, "正在自动安装轻量推理引擎 onnxruntime（约 25MB，不改动 pillow/numpy）")
+        _report(18, "正在异步安装轻量推理引擎 onnxruntime（约 25MB，不改动 pillow/numpy）")
         pip_base = [sys.executable, "-m", "pip", "install", "--no-input"]
         if proxy_clean:
             pip_base.extend(["--proxy", proxy_clean])
@@ -736,19 +735,18 @@ def prepare_rembg_model(
         install_ok = False
         for cmd in cmds:
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    encoding="utf-8",
-                    errors="replace",
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
+                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=300)
                 if proc.returncode == 0:
                     install_ok = True
                     installed_now = True
                     break
-                tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-4:]
+                text = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
+                tail = text.splitlines()[-4:]
                 last_err = " | ".join(line.strip() for line in tail if line.strip())
             except Exception as exc:
                 last_err = str(exc)
@@ -769,7 +767,7 @@ def prepare_rembg_model(
         _ORT_SESSION_CACHE.pop(f"{clean_model}:{model_path}", None)
         _report(52, f"准备下载 {clean_model}.onnx 权重文件")
         try:
-            _download_rembg_weights_atomic(
+            await _download_rembg_weights_async(
                 clean_model, model_path, proxy=proxy_clean, progress_cb=_report
             )
         except Exception as exc:
@@ -783,9 +781,9 @@ def prepare_rembg_model(
     _report(94, f"正在加载并校验 {clean_model} 推理会话")
     try:
         importlib.invalidate_caches()
-        _get_ort_session(clean_model, models_dir=models_dir)
+        await asyncio.to_thread(_get_ort_session, clean_model, models_dir=models_dir)
         updated = get_rembg_status(clean_model, models_dir=models_dir)
-        _report(100, "本机 AI 视觉抠图已就绪")
+        _report(100, "本机 AI 抠图已就绪")
         return {**updated, "ok": True, "installed_now": installed_now}
     except Exception as exc:
         updated = get_rembg_status(clean_model, models_dir=models_dir)
@@ -842,7 +840,11 @@ def keyout_portrait_with_rembg(
 
 
 def merge_ai_person_mask_with_chroma(raw_image_bytes: bytes, ai_rgba_bytes: bytes) -> bytes:
-    """Fuse AI person alpha (protects eyes/hair/attire 100%) with chroma-key cutout (preserves local themed scenery)."""
+    """Fuse AI person alpha (protects eyes/hair/attire 100%) with chroma-key cutout (preserves local themed scenery).
+
+    Outside the AI person silhouette, residual pure-chroma screen pockets (e.g. tiny gaps between leaves,
+    window mullions, or flower pots) are aggressively cleared without risking any part of the character.
+    """
     chroma_bytes = keyout_portrait_background_rgba(raw_image_bytes)
     with Image.open(io.BytesIO(raw_image_bytes)) as raw_img, \
          Image.open(io.BytesIO(chroma_bytes)) as ch_img, \
@@ -860,9 +862,117 @@ def merge_ai_person_mask_with_chroma(raw_image_bytes: bytes, ai_rgba_bytes: byte
         ch_arr = np.asarray(ch_rgba, dtype=np.uint8).copy()
         ai_alpha = np.asarray(ai_rgba, dtype=np.uint8)[:, :, 3]
 
-        # 1. Union alpha: keep both themed scenery (chroma) and full character subject (AI)
+        # Detect border chroma screen color from raw image so we can clean tiny scenery gaps outside AI person
+        rgb = raw_arr[:, :, :3].astype(np.float32)
+        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        border = np.concatenate(
+            [
+                rgb[:2, :, :].reshape(-1, 3),
+                rgb[-2:, :, :].reshape(-1, 3),
+                rgb[:, :2, :].reshape(-1, 3),
+                rgb[:, -2:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        r0, g0, b0 = np.median(border, axis=0)
+        chroma_mode = "neutral"
+        if g0 - max(r0, b0) > 36.0:
+            chroma_mode = "green"
+        elif min(r0, b0) - g0 > 36.0:
+            chroma_mode = "magenta"
+        elif r0 - max(g0, b0) > 36.0:
+            chroma_mode = "red"
+        elif b0 - max(r0, g0) > 36.0:
+            chroma_mode = "blue"
+
+        if chroma_mode != "neutral":
+            if chroma_mode == "green":
+                score = g - np.maximum(r, b)
+            elif chroma_mode == "magenta":
+                score = np.minimum(r, b) - g
+            elif chroma_mode == "red":
+                score = r - np.maximum(g, b)
+            else:
+                score = b - np.maximum(r, g)
+            dist_bg = np.abs(r - r0) + np.abs(g - g0) + np.abs(b - b0)
+            rn, gn, bn = r / 255.0, g / 255.0, b / 255.0
+            mx = np.maximum(np.maximum(rn, gn), bn)
+            mn = np.minimum(np.minimum(rn, gn), bn)
+            df = mx - mn
+            sat = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
+            hue = np.zeros_like(mx)
+            nz = df > 1e-5
+            safe_df = np.where(nz, df, 1.0)
+            r_max = nz & (mx == rn)
+            g_max = nz & (mx == gn) & (~r_max)
+            b_max = nz & (~r_max) & (~g_max)
+            hue[r_max] = (60.0 * ((gn[r_max] - bn[r_max]) / safe_df[r_max]) + 360.0) % 360.0
+            hue[g_max] = (60.0 * ((bn[g_max] - rn[g_max]) / safe_df[g_max]) + 120.0) % 360.0
+            hue[b_max] = (60.0 * ((rn[b_max] - gn[b_max]) / safe_df[b_max]) + 240.0) % 360.0
+
+            # Outside the AI person mask, clear ONLY high-purity true chroma backdrop pixels (strict hue + dist_bg)
+            # so warm walnut wood, golden sunset lighting, or natural foliage are never chewed up.
+            outside_person = ai_alpha < 64
+            if chroma_mode == "red":
+                pure_red_hue = (hue >= 350.0) | (hue <= 8.0)
+                scenery_bg = (
+                    outside_person
+                    & pure_red_hue
+                    & (r > 175.0)
+                    & (g < 75.0)
+                    & (b < 75.0)
+                    & (score > 95.0)
+                    & (sat > 0.62)
+                    & (dist_bg < 105.0)
+                )
+            elif chroma_mode == "green":
+                pure_green_hue = (hue >= 88.0) & (hue <= 155.0)
+                scenery_bg = (
+                    outside_person
+                    & pure_green_hue
+                    & (g > 155.0)
+                    & (score > 65.0)
+                    & (sat > 0.45)
+                    & (dist_bg < 105.0)
+                )
+            elif chroma_mode == "magenta":
+                pure_mag_hue = (hue >= 286.0) & (hue <= 318.0)
+                scenery_bg = (
+                    outside_person
+                    & pure_mag_hue
+                    & (score > 75.0)
+                    & (sat > 0.48)
+                    & (dist_bg < 105.0)
+                )
+            else:
+                pure_blue_hue = (hue >= 210.0) & (hue <= 246.0)
+                scenery_bg = (
+                    outside_person
+                    & pure_blue_hue
+                    & (b > 155.0)
+                    & (score > 75.0)
+                    & (sat > 0.48)
+                    & (dist_bg < 105.0)
+                )
+
+            if np.any(scenery_bg):
+                # Only feather 1px immediate anti-aliased fringe of cleared pockets (never chew wood/leaves)
+                ch_arr[scenery_bg, 3] = 0
+                halo = (
+                    np.asarray(
+                        Image.fromarray(scenery_bg.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(3))
+                    )
+                    > 127
+                ) & (~scenery_bg) & outside_person & (score > 45.0) & (sat > 0.42) & (dist_bg < 135.0)
+                if np.any(halo):
+                    ch_arr[halo, 3] = np.minimum(
+                        ch_arr[halo, 3],
+                        (np.clip((95.0 - score[halo]) / 50.0, 0.0, 1.0) * 255.0).astype(np.uint8),
+                    )
+
+        # 1. Union alpha: keep both cleaned themed scenery (chroma) and full character subject (AI)
         merged_alpha = np.maximum(ch_arr[:, :, 3], ai_alpha)
-        # 2. Restore untouched original RGB inside high-confidence AI person interior so pupils/hair never despill
+        # 2. Restore untouched original RGB inside high-confidence AI person interior so pupils/ribbons never despill
         person_interior = ai_alpha >= 200
         ch_arr[person_interior, :3] = raw_arr[person_interior, :3]
         ch_arr[:, :, 3] = merged_alpha
@@ -1075,8 +1185,13 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         # Chroma-dominant exterior pixels plus strictly-verified enclosed chroma-screen pockets (between legs / arms).
         # Interior holes must stay close to the actual border backdrop RGB & exceed minimum area so pupils/gems stay opaque.
         if chroma_mode == "red":
-            cand = ((score > 48.0) & (sat > 0.45)) | ((dist_bg < 52.0) & (score > 16.0)) | chroma_hue_match
-            inner_holes = (score > 80.0) & (dist_bg < 68.0) & (sat > 0.58)
+            pure_red_band = (hue >= 346.0) | (hue <= 12.0)
+            cand = (
+                (pure_red_band & (score > 58.0) & (sat > 0.52) & (r > 130.0))
+                | ((dist_bg < 64.0) & (score > 20.0))
+                | chroma_hue_match
+            )
+            inner_holes = pure_red_band & (score > 72.0) & (dist_bg < 92.0) & (sat > 0.56)
         elif chroma_mode == "green":
             cand = (score > 14.0) | ((dist_bg < 52.0) & (score > 4.0)) | chroma_hue_match
             inner_holes = ((score > 52.0) & (dist_bg < 95.0)) | (chroma_hue_match & (score > 20.0) & (sat > 0.30))
@@ -1086,7 +1201,7 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
 
         ext_bg = _edge_connected_bg_mask(cand)
         inner_only = inner_holes & (~ext_bg)
-        min_hole_px = max(96, int(h * w * 0.0008))
+        min_hole_px = min(380, max(48, int(h * w * 0.00025)))
         if np.any(inner_only):
             inner_holes = _filter_small_connected_components(inner_only, min_hole_px)
         else:

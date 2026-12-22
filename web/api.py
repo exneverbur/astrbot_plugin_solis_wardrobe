@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from astrbot.api.web import error_response, json_response, request, stream_response
 
-from ..core.collage import get_rembg_status, keyout_portrait_remote_async, prepare_rembg_model
+from ..core.collage import get_rembg_status, keyout_portrait_remote_async, prepare_rembg_model_async
 from ..core.constants import (
     CARD_STYLES,
     CLIMATE_BANDS,
@@ -1270,8 +1270,7 @@ class WardrobeWebController:
         ).strip()
         tid = svc._start_task("rembg_setup", f"配置本机 AI 抠图 · {model_name}", stage="检测依赖环境", progress=10)
         try:
-            res = await asyncio.to_thread(
-                prepare_rembg_model,
+            res = await prepare_rembg_model_async(
                 model_name,
                 models_dir=svc.models_dir,
                 proxy=rembg_proxy,

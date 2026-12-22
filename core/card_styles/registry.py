@@ -1,14 +1,12 @@
-"""Pluggable Card Style Registry for Collectible Garment & Outfit Cards.
+"""Card Style Registry for Collectible Garment & Outfit Cards.
 
-Developers can add custom card templates without modifying plugin source code by
-dropping a Python file into ``<plugin_data_dir>/card_styles/*.py`` and decorating
-a layer-builder function with ``@register_card_style(...)``.
+Built-in card templates are registered statically via ``@register_card_style(...)``.
+Dynamic execution of external Python scripts from the data directory is intentionally
+disabled for security.
 """
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -184,31 +182,6 @@ def unregister_card_style(style_id: str) -> None:
 
 
 def load_external_card_styles(styles_dir: Path, logger: Any = None) -> list[str]:
-    """Safely discover and import external ``*.py`` card style scripts from ``styles_dir``."""
-    loaded: list[str] = []
-    try:
-        styles_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return loaded
-    for py_file in sorted(styles_dir.glob("*.py")):
-        if py_file.name.startswith("_"):
-            continue
-        mod_name = f"solis_wardrobe_ext_card_style_{py_file.stem}"
-        try:
-            before_ids = set(_REGISTRY.keys())
-            spec = importlib.util.spec_from_file_location(mod_name, str(py_file))
-            if spec is None or spec.loader is None:
-                continue
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
-            after_ids = set(_REGISTRY.keys())
-            added = sorted(after_ids - before_ids)
-            loaded.extend(added or [py_file.stem])
-        except Exception as exc:
-            if logger is not None:
-                try:
-                    logger.warning(f"[solis_wardrobe] 加载自定义卡面脚本 {py_file.name} 失败：{exc}")
-                except Exception:
-                    pass
-    return loaded
+    """Disabled for security: never dynamically execute external Python files from data directory."""
+    _ = (styles_dir, logger)
+    return []

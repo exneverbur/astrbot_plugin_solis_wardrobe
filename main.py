@@ -17,7 +17,6 @@ from astrbot.api.message_components import Image as MsgImage
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, StarTools
 
-from .core.card_styles import load_external_card_styles
 from .core.constants import PHOTO_MODES, is_changeable_location
 from .core.media import MediaStore
 from .core.solis_bridge import SolisBridge
@@ -113,9 +112,6 @@ class SolisWardrobePlugin(Star):
 
         self.storage = WardrobeStorage(self.data_dir / "wardrobe.db")
         self.media = MediaStore(self.data_dir / "media")
-        loaded_styles = load_external_card_styles(self.data_dir / "card_styles", logger=self.logger)
-        if loaded_styles:
-            self.logger.info(f"[{PLUGIN_NAME}] 已加载自定义分享卡样式：{', '.join(loaded_styles)}")
         runtime_cfg = (self.storage.get_settings().get("runtime") or {})
         max_conc = int(runtime_cfg.get("max_concurrency") or self.config.get("max_concurrency", 2) or 2)
         self.service = WardrobeService(self.storage, self.media, max_concurrency=max_conc)

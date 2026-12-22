@@ -2234,10 +2234,23 @@ class RelayProviderMockTests(unittest.TestCase):
             media = MediaStore(root / "m")
             try:
                 loaded = load_external_card_styles(styles_dir)
-                self.assertIn("unit_neon", loaded)
+                # External dynamic script execution is intentionally disabled for security
+                self.assertEqual(loaded, [])
                 ids = [s["id"] for s in list_card_styles()]
                 self.assertIn("style_1", ids)
-                self.assertIn("unit_neon", ids)
+                self.assertNotIn("unit_neon", ids)
+
+                # In-process registration via decorator still works cleanly
+                from astrbot_plugin_solis_wardrobe.core.card_styles import register_card_style
+
+                @register_card_style("unit_neon", name="测试霓虹", target="both", author="Tester", order=99)
+                def _render(ctx):
+                    bg = Image.new("RGBA", (ctx.card_w, ctx.card_h), (12, 16, 28, 255))
+                    fg = Image.new("RGBA", (ctx.card_w, ctx.card_h), (0, 0, 0, 0))
+                    return bg, fg, 0.8, -40
+
+                ids2 = [s["id"] for s in list_card_styles()]
+                self.assertIn("unit_neon", ids2)
 
                 mid = media.save_bytes("garments", _sample_png((180, 140, 210)))
                 g = storage.save_garment({"name": "测试丝巾", "slot": "accessory", "media_id": mid})
