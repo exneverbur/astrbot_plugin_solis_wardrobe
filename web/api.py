@@ -298,10 +298,10 @@ class WardrobeWebController:
     # ---------------- Collectible Cards ----------------
 
     async def api_cards_styles(self):
-        err = self._require_auth()
-        if err is not None:
-            return err
-        kind = str(request.args.get("kind") or "").strip().lower()
+        guard = self._guard()
+        if guard is not None:
+            return guard
+        kind = str(request.query.get("kind") or "").strip().lower()
         items = [
             {
                 "key": s["id"],

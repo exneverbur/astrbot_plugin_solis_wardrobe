@@ -2,8 +2,11 @@ name: astrbot_plugin_solis_wardrobe
 display_name: "虚拟世界: 魔法衣橱"
 desc: 面向虚拟角色人格的模块化衣橱、动态穿搭拼图、多供应商生图拍照与每日穿搭扩展。支持独立运行与 SOLIS 深度联动。
 short_desc: 模块化换装、拼图参考与拍照扩展
-version: 1.0.0
+version: 1.0.1
 author: exneverbur
 repo: https://github.com/exneverbur/astrbot_plugin_solis_wardrobe
 category: entertainment
 astrbot_version: ">=4.20.0"
+pages:
+  - name: wardrobe
+    title: 魔法衣橱工作台
