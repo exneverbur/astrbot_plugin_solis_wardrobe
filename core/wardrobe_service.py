@@ -40,6 +40,7 @@ from .constants import (
     POSTER_STYLES,
     PROFILE_ART_STYLE_DEFAULTS,
     TRYON_POSE_VARIATIONS,
+    TRYON_SCENE_CONCEPTS,
     apply_slot_assignment,
     is_home_location,
     normalize_photo_presets,
@@ -197,6 +198,7 @@ class WardrobeService:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._last_tryon_pose: str = ""
+        self._recent_tryon_scenes: list[str] = []
         self._last_purge_ts: float = 0.0
 
     def _start_task(
@@ -1655,6 +1657,88 @@ class WardrobeService:
         boxes, _ = await self._analyze_portrait_cut_and_poster(media_id, {"name": "", "description": ""})
         return boxes
 
+    async def _plan_tryon_art_direction(
+        self,
+        outfit: dict[str, Any],
+        item_lines: list[str],
+        extra_note: str = "",
+    ) -> tuple[str, str]:
+        """Plan a tailored, non-repetitive scene/pose/lighting direction for an outfit portrait."""
+        outfit_name = str(outfit.get("name") or "").strip()
+        outfit_desc = str(outfit.get("description") or "").strip()
+        scene_type = str(outfit.get("scene_type") or "").strip()
+        recent_avoid = list(self._recent_tryon_scenes[-4:])
+        note_clean = str(extra_note or "").strip()
+
+        # 1. Try lightweight text LLM art direction first
+        avoid_line = (
+            f"最近已用过的置景（本次严禁重复相同元素或构图）：{'、'.join(recent_avoid)}\n"
+            if recent_avoid
+            else ""
+        )
+        user_pref_line = (
+            f"用户指定的场景/氛围偏好（最高优先级，必须忠实围绕它展开）：{note_clean}\n"
+            if note_clean
+            else ""
+        )
+        planner_prompt = (
+            "你是顶尖时装画报美术指导。请为下面这套穿搭策划一个「独一无二、绝不雷同」的全身立绘局部置景与姿态方案。\n"
+            f"穿搭名称：{outfit_name}\n"
+            f"穿搭说明：{outfit_desc}\n"
+            f"适用场景：{scene_type}\n"
+            f"单品清单：\n" + "\n".join(item_lines) + "\n"
+            + user_pref_line
+            + avoid_line
+            + "【核心要求】\n"
+            "1. 打造游戏精二立绘 / 高定时装插画水准的华丽多层次局部群景！必须包含三层要素：①有建筑/空间纵深感的主体结构（如雕花石护栏与临水台阶、欧式拱窗与垂坠丝绒帘、法式露台遮阳篷与藤椅圆桌、海岸木栈道与浪花切面、拉丝金属画框与长虹玻璃屏风、东方竹影青石檐角等）；②2~3件呼应服装主题的精致细节道具；③前景氛围动态元素（斜织雨丝、水面涟漪倒影、百叶窗光斑、逆光发丝金边、微光水雾或飘落光尘）。\n"
+            "2. 严禁只画孤零零一根光秃秃的灯柱/单一道具配空地板的寒酸构图，也严禁套用千篇一律的悬浮底座+书架+撒花瓣。\n"
+            "3. 整组群景需自然收束在画面中央（不铺满画布四周，方便透明抠像），姿态与场景自然互动并完整展示全身服装与鞋袜。\n"
+            "仅输出合法 JSON，字段画面感饱满具体（中文，scene 60~100字，pose/lighting 各30~50字）：\n"
+            '{"tag":"4~8字置景核心标签","scene":"包含主体空间结构、细节点缀道具与前景氛围元素的饱满置景描述","pose":"人物全身姿态、手部互动与神情","lighting":"主光源、轮廓光与冷暖氛围"}'
+        )
+        try:
+            raw = await self._call_text_llm(planner_prompt)
+            if raw:
+                m = _JSON_BLOCK_RE.search(str(raw))
+                if m:
+                    data = json.loads(m.group(0))
+                    if isinstance(data, dict):
+                        sc = str(data.get("scene") or "").strip()
+                        po = str(data.get("pose") or "").strip()
+                        li = str(data.get("lighting") or "").strip()
+                        tg = str(data.get("tag") or sc[:10]).strip()
+                        if sc:
+                            parts = [f"局部置景：{sc}"]
+                            if po:
+                                parts.append(f"人物姿态：{po}")
+                            if li:
+                                parts.append(f"光影氛围：{li}")
+                            return "\n".join(parts), tg
+        except Exception:
+            pass
+
+        # 2. Smart fallback from diverse non-floating-island scene concepts
+        haystack = f"{outfit_name} {outfit_desc} {scene_type} {note_clean} " + " ".join(item_lines)
+        haystack_low = haystack.lower()
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for concept in TRYON_SCENE_CONCEPTS:
+            if concept["key"] in recent_avoid:
+                continue
+            score = sum(1 for kw in concept["tags"] if kw.lower() in haystack_low)
+            scored.append((score, concept))
+        if not scored:
+            scored = [(0, c) for c in TRYON_SCENE_CONCEPTS]
+        max_score = max(s for s, _ in scored)
+        pool = [c for s, c in scored if s == max_score] if max_score > 0 else [c for _, c in scored]
+        chosen_scene = random.choice(pool)
+
+        pose_choices = [p for p in TRYON_POSE_VARIATIONS if p != self._last_tryon_pose] or list(TRYON_POSE_VARIATIONS)
+        chosen_pose = random.choice(pose_choices)
+        self._last_tryon_pose = chosen_pose
+
+        plan_text = f"局部置景：{chosen_scene['desc']}\n人物姿态：{chosen_pose}"
+        return plan_text, str(chosen_scene["key"])
+
     async def generate_tryon_for_outfit(
         self,
         outfit_id: str,
@@ -1662,11 +1746,11 @@ class WardrobeService:
         scope_key: str = "default",
         extra_note: str = "",
     ) -> dict[str, Any]:
-        """Generate a clean 3:4 full-body AI lookbook portrait and crop detail close-ups."""
+        """Generate a clean 4:3 full-body AI lookbook portrait and crop detail close-ups."""
         outfit = self.storage.get_outfit(outfit_id)
         if outfit is None:
             raise ValueError("指定穿搭不存在。")
-        tid = self._start_task("tryon", f"全身立绘 · {outfit['name']}", stage="准备人设与单品拼图板", progress=20)
+        tid = self._start_task("tryon", f"全身立绘 · {outfit['name']}", stage="准备人设与单品拼图板", progress=18)
         try:
             profile = self.storage.get_profile(scope_key)
             collage_mid = await self.ensure_outfit_collage(outfit)
@@ -1687,8 +1771,9 @@ class WardrobeService:
                 if (
                     not configured_prompt
                     or "抠像幕布" not in configured_prompt
-                    or "微景" not in configured_prompt
                     or "浅暖灰" in configured_prompt
+                    or "学院书架与樱花瓣" in configured_prompt
+                    or "微景浮岛" in configured_prompt
                 )
                 else configured_prompt
             )
@@ -1717,16 +1802,21 @@ class WardrobeService:
                 f"- {(smap.get(it['slot']) or {}).get('label_zh', it['slot'])}：{it['garment']['name']}（{it['garment']['description']}）"
                 for it in outfit.get("items") or []
             ]
+
+            self._update_task(tid, progress=30, stage="策划专属立绘置景与光影")
+            art_plan, scene_tag = await self._plan_tryon_art_direction(outfit, item_lines, extra_note=extra_note)
+            if scene_tag:
+                self._recent_tryon_scenes.append(scene_tag)
+                if len(self._recent_tryon_scenes) > 6:
+                    self._recent_tryon_scenes = self._recent_tryon_scenes[-6:]
+
             prompt_parts = [
                 self._identity_anchor(profile),
                 _art_style_medium_hint(profile),
                 self._sanitize_prompt(base_prompt),
+                "【本次专属置景与光影策划】\n" + self._sanitize_prompt(art_plan),
                 screen_spec,
             ]
-            pose_choices = [p for p in TRYON_POSE_VARIATIONS if p != self._last_tryon_pose] or list(TRYON_POSE_VARIATIONS)
-            chosen_pose = random.choice(pose_choices)
-            self._last_tryon_pose = chosen_pose
-            prompt_parts.append(f"本次立绘姿态指引：{chosen_pose}")
             prompt_parts.append("本套穿搭清单：\n" + self._sanitize_prompt("\n".join(item_lines)))
             user_entries: list[tuple[str, str]] = []
             if profile.get("appearance_text"):
@@ -1734,12 +1824,12 @@ class WardrobeService:
             if profile.get("style_prompt"):
                 user_entries.append(("画面风格基调", self._sanitize_prompt(profile["style_prompt"])))
             if extra_note:
-                user_entries.append(("补充画面指令", self._sanitize_prompt(extra_note)))
+                user_entries.append(("用户指定场景与画面偏好", self._sanitize_prompt(extra_note)))
             user_block = _format_user_prompt_block(user_entries)
             if user_block:
                 prompt_parts.append(user_block)
 
-            self._update_task(tid, progress=45, stage="生图模型绘制主题微景浮岛立绘中")
+            self._update_task(tid, progress=48, stage="生图模型绘制主题画报立绘中")
             res = await self._generate_image_with_failover(
                 "photo",
                 ImageGenRequest(
@@ -1757,7 +1847,7 @@ class WardrobeService:
             self._update_task(tid, progress=68, stage="智能透明幕布抠像与边缘去溢色")
             cutout_bytes = await asyncio.to_thread(keyout_portrait_background_rgba, res.image_bytes)
             full_mid = self.media.save_bytes("tryon", cutout_bytes)
-            self._update_task(tid, progress=80, stage="识别局部视窗与提炼画报主题文案")
+            self._update_task(tid, progress=82, stage="识别局部视窗与提炼画报主题文案")
             boxes, poster_meta = await self._analyze_portrait_cut_and_poster(full_mid, outfit)
             slices = await asyncio.to_thread(crop_portrait_detail_zones, cutout_bytes, boxes)
             detail_mids: dict[str, str] = {}
@@ -1765,16 +1855,52 @@ class WardrobeService:
                 z_bytes = slices.get(zone)
                 if z_bytes:
                     detail_mids[zone] = self.media.save_bytes("tryon", z_bytes)
+            # Backfill previous portrait into Gallery before overwriting so earlier portraits are never lost
+            prev_tryon_mid = str(outfit.get("tryon_media_id") or "").strip()
+            if prev_tryon_mid and not self.storage.find_photo_by_media(outfit_id, prev_tryon_mid, mode="portrait"):
+                prev_pm = dict(outfit.get("poster_meta") or {})
+                self.storage.add_photo(
+                    session_id="studio",
+                    outfit_id=outfit_id,
+                    mode="portrait",
+                    media_id=prev_tryon_mid,
+                    intent=str(prev_pm.get("theme_zh") or outfit.get("name") or "历史立绘"),
+                    location_text="立绘影棚",
+                    extra={
+                        "detail_media_ids": dict(outfit.get("detail_media_ids") or {}),
+                        "poster_meta": prev_pm,
+                    },
+                )
+
             updated = self.storage.update_outfit_media(
                 outfit_id,
                 tryon_media_id=full_mid,
                 detail_media_ids=detail_mids,
                 poster_meta=poster_meta,
             )
+            # Archive the newly generated portrait into the Gallery (影像志)
+            portrait_intent = str(
+                scene_tag or extra_note or poster_meta.get("theme_zh") or outfit.get("name") or "套装立绘"
+            ).strip()
+            self.storage.add_photo(
+                session_id="studio",
+                outfit_id=outfit_id,
+                mode="portrait",
+                media_id=full_mid,
+                prompt_used="\n\n".join(s for s in prompt_parts if s),
+                intent=portrait_intent,
+                location_text="立绘影棚",
+                provider_name=res.provider_label or self._provider_for("photo").config.model,
+                extra={
+                    "detail_media_ids": detail_mids,
+                    "poster_meta": poster_meta,
+                    "scene_tag": scene_tag,
+                },
+            )
             self._finish_task(
                 tid,
                 ok=True,
-                stage="微景立绘与主题画报就绪",
+                stage="专属立绘与主题画报就绪",
                 detail=f"{poster_meta.get('theme_zh', outfit['name'])} · {poster_meta.get('theme_en', '')}".strip(" ·"),
             )
             return updated or outfit

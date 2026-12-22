@@ -13,6 +13,7 @@ const ui = {
   lookbookDirection: "next", // next | prev
   lookbookStageMedia: "auto", // auto | portrait | tryon | collage
   lookbookFocusZone: "", // "" | face | attire | lower
+  lookbookPortraitDrawerOpen: false,
   token: "",
   passwordRequired: false,
   solis: { linked: false, location_text: "", is_home: false, location_changeable: true, weather_text: "", nodes: [] },
@@ -322,6 +323,7 @@ function preloadLookbookNeighbors(outfits, currentIdx, isFirstVisit) {
 
 function photoModeLabel(key) {
   if (key === "ref") return "人物参考";
+  if (key === "portrait") return "套装立绘";
   const found = (ui.schema.photo_modes || {})[key];
   return found ? found.label : key;
 }

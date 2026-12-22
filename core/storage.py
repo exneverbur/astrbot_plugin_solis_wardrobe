@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extraction_prompt": DEFAULT_EXTRACTION_PROMPT,
     "garment_text_prompt": DEFAULT_GARMENT_TEXT_PROMPT,
     "tryon_prompt": DEFAULT_TRYON_PROMPT,
+    "tryon_scene_presets": [],
     "safety_prompt": {
         "enabled": False,
         "anchor_template": DEFAULT_SAFETY_ANCHOR_TEMPLATE,
@@ -300,6 +301,7 @@ class WardrobeStorage:
                 provider_name TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'active',
                 archived_at REAL NOT NULL DEFAULT 0.0,
+                extra_json TEXT NOT NULL DEFAULT '{}',
                 created_at REAL NOT NULL
             );
 
@@ -336,6 +338,8 @@ class WardrobeStorage:
             self._conn.execute("ALTER TABLE photos ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
         if "archived_at" not in photo_cols:
             self._conn.execute("ALTER TABLE photos ADD COLUMN archived_at REAL NOT NULL DEFAULT 0.0")
+        if "extra_json" not in photo_cols:
+            self._conn.execute("ALTER TABLE photos ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_status ON photos(status, created_at DESC)")
         self._conn.execute("UPDATE photos SET status = 'archived' WHERE status = 'trash'")
         self._conn.commit()
@@ -1172,18 +1176,20 @@ class WardrobeStorage:
         location_text: str = "",
         target_media_id: str = "",
         provider_name: str = "",
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         pid = f"ph_{uuid.uuid4().hex[:12]}"
         now = time.time()
+        extra_str = _json_dumps(extra if isinstance(extra, dict) else {})
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO photos(
                     id, session_id, outfit_id, mode, media_id, prompt_used,
                     intent, location_text, target_media_id, provider_name,
-                    status, archived_at, created_at
+                    status, archived_at, extra_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0.0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0.0, ?, ?)
                 """,
                 (
                     pid,
@@ -1196,6 +1202,7 @@ class WardrobeStorage:
                     str(location_text or ""),
                     str(target_media_id or ""),
                     str(provider_name or ""),
+                    extra_str,
                     now,
                 ),
             )
@@ -1206,6 +1213,69 @@ class WardrobeStorage:
             cap = 500
         self.enforce_photo_cap(max(1, cap))
         return self.get_photo(pid) or {}
+
+    def find_photo_by_media(
+        self,
+        outfit_id: str,
+        media_id: str,
+        mode: str = "portrait",
+    ) -> dict[str, Any] | None:
+        mid = str(media_id or "").strip()
+        if not mid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT p.*, COALESCE(o.name, '') AS outfit_name
+                FROM photos p
+                LEFT JOIN outfits o ON o.id = p.outfit_id
+                WHERE p.outfit_id = ? AND p.media_id = ? AND p.mode = ?
+                ORDER BY p.created_at DESC
+                LIMIT 1
+                """,
+                (str(outfit_id or ""), mid, str(mode or "portrait")),
+            ).fetchone()
+        return self._row_to_photo(row) if row is not None else None
+
+    def select_outfit_portrait(self, outfit_id: str, photo_id: str) -> dict[str, Any] | None:
+        """Switch an outfit's active portrait (plus its detail crops & poster meta) to a saved portrait photo."""
+        oid = str(outfit_id or "").strip()
+        pid = str(photo_id or "").strip()
+        outfit = self.get_outfit(oid)
+        photo = self.get_photo(pid)
+        if outfit is None or photo is None:
+            return None
+        if str(photo.get("mode") or "") != "portrait":
+            raise ValueError("仅支持切换类型为「套装立绘」的历史影像。")
+        if str(photo.get("outfit_id") or "") != oid:
+            raise ValueError("该立绘不属于当前套装。")
+
+        # Backfill existing legacy portrait if it wasn't archived in photos yet
+        cur_mid = str(outfit.get("tryon_media_id") or "").strip()
+        if cur_mid and cur_mid != str(photo.get("media_id") or "") and not self.find_photo_by_media(oid, cur_mid, mode="portrait"):
+            cur_pm = dict(outfit.get("poster_meta") or {})
+            self.add_photo(
+                session_id="studio",
+                outfit_id=oid,
+                mode="portrait",
+                media_id=cur_mid,
+                intent=str(cur_pm.get("theme_zh") or outfit.get("name") or "历史立绘"),
+                location_text="立绘影棚",
+                extra={
+                    "detail_media_ids": dict(outfit.get("detail_media_ids") or {}),
+                    "poster_meta": cur_pm,
+                },
+            )
+
+        extra = photo.get("extra") if isinstance(photo.get("extra"), dict) else {}
+        detail_mids = extra.get("detail_media_ids") if isinstance(extra.get("detail_media_ids"), dict) else {}
+        poster_meta = extra.get("poster_meta") if isinstance(extra.get("poster_meta"), dict) else {}
+        return self.update_outfit_media(
+            oid,
+            tryon_media_id=str(photo["media_id"]),
+            detail_media_ids=detail_mids,
+            poster_meta=poster_meta if poster_meta else (outfit.get("poster_meta") or {}),
+        )
 
     def enforce_photo_cap(self, max_photos: int = 500) -> int:
         """Archive oldest active photos when total active count exceeds ``max_photos``."""
@@ -1256,6 +1326,7 @@ class WardrobeStorage:
             "provider_name": row["provider_name"],
             "status": str(row["status"] or "active") if "status" in keys else "active",
             "archived_at": float(row["archived_at"] or 0.0) if "archived_at" in keys else 0.0,
+            "extra": _json_loads(row["extra_json"], {}) if "extra_json" in keys else {},
             "created_at": float(row["created_at"]),
         }
 
@@ -1417,12 +1488,26 @@ class WardrobeStorage:
                 for col in row:
                     if col:
                         refs.add(str(col))
-            for row in self._conn.execute("SELECT collage_media_id, tryon_media_id FROM outfits"):
-                for col in row:
-                    if col:
-                        refs.add(str(col))
-            for row in self._conn.execute("SELECT media_id, target_media_id FROM photos"):
-                for col in row:
-                    if col:
-                        refs.add(str(col))
+            for row in self._conn.execute("SELECT collage_media_id, tryon_media_id, detail_media_json FROM outfits"):
+                if row[0]:
+                    refs.add(str(row[0]))
+                if row[1]:
+                    refs.add(str(row[1]))
+                details = _json_loads(row[2], {})
+                if isinstance(details, dict):
+                    for mid in details.values():
+                        if mid:
+                            refs.add(str(mid))
+            for row in self._conn.execute("SELECT media_id, target_media_id, extra_json FROM photos"):
+                if row[0]:
+                    refs.add(str(row[0]))
+                if row[1]:
+                    refs.add(str(row[1]))
+                extra = _json_loads(row[2], {})
+                if isinstance(extra, dict):
+                    details = extra.get("detail_media_ids")
+                    if isinstance(details, dict):
+                        for mid in details.values():
+                            if mid:
+                                refs.add(str(mid))
         return refs

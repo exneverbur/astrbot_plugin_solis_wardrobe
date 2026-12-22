@@ -462,7 +462,7 @@ async function downloadMediaById(mediaId, nameHint = "wardrobe_photo") {
 
 function openPhotoDeck(outfitId, startIndex = 0) {
   const look = (ui.outfits || []).find((o) => o.id === outfitId);
-  const items = (ui.photos || []).filter((p) => p.outfit_id === outfitId);
+  const items = (ui.photos || []).filter((p) => p.outfit_id === outfitId && p.mode !== "portrait");
   if (!items.length) {
     toast("该套穿搭尚无实拍记录。", true);
     return;
@@ -707,7 +707,41 @@ function bindGlobalEvents() {
     if (replayIntroBtn) {
       ui.forceFullLookbookIntro = true;
       ui.lookbookFocusZone = "";
+      ui.lookbookPortraitDrawerOpen = false;
       renderLookbookView();
+      return;
+    }
+    const togglePortraitHistoryBtn = t.closest("[data-toggle-portrait-history]");
+    if (togglePortraitHistoryBtn) {
+      const action = togglePortraitHistoryBtn.getAttribute("data-toggle-portrait-history") || "toggle";
+      ui.lookbookPortraitDrawerOpen = action === "close" ? false : !ui.lookbookPortraitDrawerOpen;
+      renderLookbookView();
+      return;
+    }
+    const selectPortraitBtn = t.closest("[data-select-outfit-portrait]");
+    if (selectPortraitBtn && !selectPortraitBtn.disabled) {
+      const pid = selectPortraitBtn.getAttribute("data-select-outfit-portrait") || "";
+      const oid = selectPortraitBtn.getAttribute("data-outfit-id") || "";
+      if (pid && oid) {
+        selectPortraitBtn.disabled = true;
+        const res = await apiPost("outfits/select-portrait", { id: oid, photo_id: pid });
+        selectPortraitBtn.disabled = false;
+        if (res && res.ok && res.outfit) {
+          const idx = (ui.outfits || []).findIndex((o) => o.id === oid);
+          if (idx >= 0) ui.outfits[idx] = res.outfit;
+          if (ui.activeOutfit && ui.activeOutfit.id === oid) ui.activeOutfit = res.outfit;
+          ui.lookbookFocusZone = "";
+          await refreshPhotos();
+          renderActiveView();
+          const lb = $("lightbox");
+          if (lb && !lb.classList.contains("hidden")) {
+            openLightbox(ui.lightboxIndex || 0);
+          }
+          toast("已切换为所选历史立绘。");
+        } else {
+          toast((res && res.error) || "切换历史立绘失败。", true);
+        }
+      }
       return;
     }
     const editPosterBtn = t.closest("[data-edit-poster-meta]");
@@ -745,6 +779,7 @@ function bindGlobalEvents() {
       ui.lookbookDirection = dir;
       ui.lookbookStageMedia = "auto";
       ui.lookbookFocusZone = "";
+      ui.lookbookPortraitDrawerOpen = false;
       ui.lookbookIndex =
         dir === "prev"
           ? (ui.lookbookIndex - 1 + ui.outfits.length) % ui.outfits.length
@@ -759,6 +794,7 @@ function bindGlobalEvents() {
       ui.lookbookIndex = Math.max(0, Math.min(ui.outfits.length - 1, nextIdx));
       ui.lookbookStageMedia = "auto";
       ui.lookbookFocusZone = "";
+      ui.lookbookPortraitDrawerOpen = false;
       renderLookbookView();
       return;
     }
@@ -766,6 +802,7 @@ function bindGlobalEvents() {
     if (heroMediaBtn) {
       ui.lookbookStageMedia = heroMediaBtn.getAttribute("data-hero-media") || "auto";
       ui.lookbookFocusZone = "";
+      ui.lookbookPortraitDrawerOpen = false;
       renderLookbookView();
       return;
     }
@@ -813,17 +850,93 @@ function bindGlobalEvents() {
     const heroGenTryonBtn = t.closest("[data-hero-gen-tryon]");
     if (heroGenTryonBtn) {
       const oid = heroGenTryonBtn.getAttribute("data-hero-gen-tryon");
-      heroGenTryonBtn.disabled = true;
-      toast("正在按当前人设档案绘制全身立绘，请稍候…");
+      openTryonStudioModal(oid, "lookbook");
+      return;
+    }
+    const tryonPresetBtn = t.closest("[data-tryon-preset]");
+    if (tryonPresetBtn) {
+      const noteEl = $("tryon-scene-note");
+      if (noteEl) {
+        noteEl.value = tryonPresetBtn.getAttribute("data-tryon-preset") || "";
+        noteEl.focus();
+      }
+      return;
+    }
+    if (t.id === "btn-save-tryon-preset") {
+      const noteVal = ($("tryon-scene-note")?.value || "").trim();
+      if (!noteVal) {
+        toast("请先输入场景提示词内容后再保存为预设。", true);
+        return;
+      }
+      const rawLabel = ($("tryon-preset-name")?.value || "").trim();
+      const label = (rawLabel || noteVal.replace(/\s+/g, "").slice(0, 8)).slice(0, 16) || "自定义场景";
+      const prev = Array.isArray((ui.settings || {}).tryon_scene_presets) ? [...ui.settings.tryon_scene_presets] : [];
+      const existIdx = prev.findIndex((p) => p && p.label === label);
+      const entry = {
+        id: existIdx >= 0 && prev[existIdx].id ? prev[existIdx].id : `tp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        value: noteVal,
+      };
+      if (existIdx >= 0) prev[existIdx] = entry;
+      else prev.unshift(entry);
+      t.disabled = true;
+      const res = await apiPost("settings/save", { settings: { tryon_scene_presets: prev } });
+      t.disabled = false;
+      if (res && res.ok) {
+        ui.settings = res.settings || { ...(ui.settings || {}), tryon_scene_presets: prev };
+        const nameEl = $("tryon-preset-name");
+        if (nameEl) nameEl.value = "";
+        const box = $("tryon-custom-presets-box");
+        if (box) box.innerHTML = _renderTryonCustomPresetsHtml();
+        toast(`已保存场景预设「${label}」。`);
+      } else {
+        toast((res && res.error) || "保存自定义预设失败。", true);
+      }
+      return;
+    }
+    const delTryonPresetBtn = t.closest("[data-del-tryon-preset]");
+    if (delTryonPresetBtn) {
+      const pid = delTryonPresetBtn.getAttribute("data-del-tryon-preset") || "";
+      const prev = Array.isArray((ui.settings || {}).tryon_scene_presets) ? [...ui.settings.tryon_scene_presets] : [];
+      const target = prev.find((p) => p && p.id === pid);
+      const next = prev.filter((p) => p && p.id !== pid);
+      const res = await apiPost("settings/save", { settings: { tryon_scene_presets: next } });
+      if (res && res.ok) {
+        ui.settings = res.settings || { ...(ui.settings || {}), tryon_scene_presets: next };
+        const box = $("tryon-custom-presets-box");
+        if (box) box.innerHTML = _renderTryonCustomPresetsHtml();
+        toast(`已移除预设${target && target.label ? `「${target.label}」` : ""}。`);
+      } else {
+        toast((res && res.error) || "删除自定义预设失败。", true);
+      }
+      return;
+    }
+    if (t.id === "btn-modal-close-footer") {
+      closeModal();
+      return;
+    }
+    if (t.id === "btn-confirm-tryon") {
+      const oid = t.getAttribute("data-tryon-oid");
+      const source = t.getAttribute("data-tryon-source") || "lookbook";
+      const extraNote = ($("tryon-scene-note")?.value || "").trim();
+      closeModal();
+      toast("正在策划专属置景并绘制全身立绘，请稍候…");
       kickTaskPoll();
-      const res = await apiPost("outfits/tryon", { id: oid });
-      heroGenTryonBtn.disabled = false;
+      const res = await apiPost("outfits/tryon", { id: oid, extra_note: extraNote });
       await pollTaskStatus(true);
       if (res && res.ok) {
-        ui.lookbookStageMedia = "portrait";
-        ui.lookbookFocusZone = "";
+        if (source === "atelier") {
+          loadOutfitIntoComposer(res.outfit);
+          ui.composer.stageView = "tryon";
+        } else {
+          ui.lookbookStageMedia = "portrait";
+          ui.lookbookFocusZone = "";
+        }
         toast("全身立绘已绘制完成。");
         await refreshAllData();
+        if (source === "modal") {
+          await openLookbookDetailModal(oid);
+        }
       } else {
         toast((res && res.error) || "全身立绘绘制失败。", true);
       }
@@ -1025,18 +1138,7 @@ function bindGlobalEvents() {
     }
     if (t.id === "btn-gen-tryon") {
       if (!ui.composer.id) return;
-      toast("正在生成全身试穿定妆照，请稍候…");
-      kickTaskPoll();
-      const res = await apiPost("outfits/tryon", { id: ui.composer.id });
-      await pollTaskStatus(true);
-      if (res && res.ok) {
-        loadOutfitIntoComposer(res.outfit);
-        ui.composer.stageView = "tryon";
-        toast("试穿定妆照已生成并存档。");
-        await refreshAllData();
-      } else {
-        toast((res && res.error) || "试穿照生成未成功。", true);
-      }
+      openTryonStudioModal(ui.composer.id, "atelier");
       return;
     }
     if (t.id === "btn-daily-generate" || t.id === "btn-lookbook-daily") {
@@ -1672,15 +1774,7 @@ function bindGlobalEvents() {
     const modalTryonBtn = t.closest("[data-modal-tryon]");
     if (modalTryonBtn) {
       const oid = modalTryonBtn.getAttribute("data-modal-tryon");
-      toast("正在生成全身试穿定妆照，请稍候…");
-      const res = await apiPost("outfits/tryon", { id: oid });
-      if (res && res.ok) {
-        toast("试穿定妆照已更新。");
-        await refreshAllData();
-        await openLookbookDetailModal(oid);
-      } else {
-        toast((res && res.error) || "试穿照生成失败。", true);
-      }
+      openTryonStudioModal(oid, "modal");
       return;
     }
     const delLookBtn = t.closest("[data-del-look]");

@@ -975,6 +975,21 @@ class WardrobeWebController:
         except Exception as exc:
             return json_response({"ok": False, "error": str(exc)})
 
+    async def api_outfits_select_portrait(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        try:
+            oid = str(payload.get("id") or payload.get("outfit_id") or "").strip()
+            pid = str(payload.get("photo_id") or "").strip()
+            updated = self.plugin.service.storage.select_outfit_portrait(oid, pid)
+            if updated is None:
+                return json_response({"ok": False, "error": "未找到对应的套装或历史立绘记录。"})
+            return json_response({"ok": True, "outfit": updated})
+        except Exception as exc:
+            return json_response({"ok": False, "error": str(exc)})
+
     async def api_outfits_wear(self):
         payload = await request.json(default={}) or {}
         guard = self._guard(payload)
@@ -1283,6 +1298,7 @@ def register_wardrobe_web_apis(plugin: "SolisWardrobePlugin") -> None:
         (f"/{p}/outfits/poster-meta", ctrl.api_outfits_poster_meta, ["POST"], "更新画报主题文案与排版风格"),
         (f"/{p}/outfits/delete", ctrl.api_outfits_delete, ["POST"], "删除套装"),
         (f"/{p}/outfits/tryon", ctrl.api_outfits_tryon, ["POST"], "生成试穿定妆照"),
+        (f"/{p}/outfits/select-portrait", ctrl.api_outfits_select_portrait, ["POST"], "切换套装历史立绘"),
         (f"/{p}/outfits/wear", ctrl.api_outfits_wear, ["POST"], "设为当前穿搭"),
         (f"/{p}/outfits/daily-generate", ctrl.api_outfits_daily_generate, ["POST"], "立即生成今日穿搭"),
         (f"/{p}/tasks/status", ctrl.api_tasks_status, ["GET"], "查询生图与视觉任务进度"),

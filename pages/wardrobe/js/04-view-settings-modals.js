@@ -1471,6 +1471,131 @@ async function openLookbookDetailModal(outfitId) {
   `);
 }
 
+const BUILTIN_TRYON_SCENE_PRESETS = [
+  {
+    label: "雨夜水边灯影",
+    value:
+      "临水古旧石砌矮护栏与湿润青石台阶一角，斜倚着雕花复古铸铁路灯，暖金色晕光穿透细密斜织的雨丝，脚下浅浅水洼与河面泛起冷蓝与琥珀交错的倒影涟漪，散落几片濡湿深色落叶与零星水雾光斑，人物可轻倚护栏或执透明长柄雨伞，冷暖双色轮廓光勾勒发丝与衣褶",
+  },
+  {
+    label: "高定杂志光影",
+    value:
+      "高定时装大片视觉构成，人物身后错落立着拉丝香槟金几何画框、半透明长虹玻璃屏风与斜切建筑光柱，地面投射利落修长的建筑斜影，空气中漂浮极细微的尘埃光粒，构图张力十足、层次丰富且克制高级",
+  },
+  {
+    label: "复古雕花拱窗",
+    value:
+      "半幅欧式雕花石砌拱形落地窗与暗纹丝绒窗帘一角，金色午后斜阳穿过格子窗棂在人物衣裙与复古拼花木地板上投下菱形光斑，窗台摆放黄铜烛台、精装旧书与垂落常春藤枝蔓，静谧华丽充满电影质感",
+  },
+  {
+    label: "暮色海岸栈道",
+    value:
+      "一段海边做旧原木栈道与白色系绳护栏一角，脚边轻拍着泛着碎金与淡紫微光的浅海浪花，远景虚化出暮色橘粉与深蓝交界的海平线光晕，海风吹起发丝、缎带与裙摆，飘散细碎水汽与逆光轮廓金边",
+  },
+  {
+    label: "法式街角露台",
+    value:
+      "欧洲街角露天咖啡馆的大理石圆桌、藤编雕花椅与深绿条纹遮阳篷一角，桌上陈设骨瓷茶具、折页外文报与玻璃花瓶里的浅色玫瑰，斑驳梧桐树影与暖阳柔和洒在身上，浪漫惬意且细节饱满",
+  },
+  {
+    label: "暗夜剧场帷幕",
+    value:
+      "华丽复古歌剧院一角，厚重深红或深靛垂坠丝绒大幕由金色流苏束带半挽，配以雕花黑铁艺复古灯架、散落的乐谱页与微亮水晶吊灯残影，戏剧性顶侧聚光灯勾勒出明暗对比强烈的立体轮廓与漂浮金粉光尘",
+  },
+  {
+    label: "中式烟雨竹廊",
+    value:
+      "青瓦飞檐下的曲折木格回廊与一角太湖石小景，廊柱旁探出几竿修长翠竹与垂落水珠的竹叶，湿润青砖地面映出朦胧天光与一盏微亮纸灯笼的暖影，半透明素纱幔随微风轻扬，飘散淡薄水墨山雾与零星竹叶，典雅清逸且东方留白层次分明",
+  },
+  {
+    label: "赛博霓虹天台",
+    value:
+      "雨后微湿的都市天台一角，工业风铁丝网护栏与错落金属通风管道构成硬朗空间纵深，身旁亮着青紫与洋红双色渐变的全息霓虹灯牌与发光标语灯箱，地面反光水渍倒映赛博霓虹光带，空气中漂浮微亮雨雾粒子与冷冽电光轮廓边，极具街头时尚张力",
+  },
+  {
+    label: "琉璃温室花房",
+    value:
+      "复古铸铁白色玻璃花房一角，弧形雕花穹顶铁艺框架与爬满藤蔓的玻璃窗棂透进通透日光，错落摆放着青苔陶盆、盛放的绣球与悬垂蕨类绿植，木质花架上陈设黄铜喷水壶与透明玻璃标本瓶，柔和丁达尔光束穿过枝叶洒落斑驳绿影与微光花粉",
+  },
+  {
+    label: "星轨天文穹顶",
+    value:
+      "古典观测台一角，黄铜打造的立体浑天仪环轨与半幅彩绘星象拱壁在人物身后交错展开，身侧立着雕花实木星图桌与复古黄铜望远镜，几张绘有烫金星座图谱的羊皮纸随微风半浮在空中，深邃钴蓝与香槟金星尘光晕环绕四周，神秘华丽充满幻想仪式感",
+  },
+  {
+    label: "冬日雪境林间",
+    value:
+      "覆盖厚厚新雪的北欧松枝拱门与古旧木质篱笆一角，枝头垂挂晶莹冰凌与零星红果，脚下踩着微陷的蓬松积雪与一盏散发暖橘烛火的复古铜提灯，细碎雪花在冷冽淡蓝冬日天光中轻舞飞扬，暖灯逆光勾勒发丝与绒边，形成通透冷暖对比",
+  },
+  {
+    label: "复古黑胶唱片角",
+    value:
+      "暖调复古黑胶听音角，胡桃木格栅墙面与错落摆放的黑胶唱片封面构成丰富纵深，旁侧木质边几上放着旋转中的黑胶唱机、黄铜台灯与半杯折射琥珀光晕的冰镇苏打，百叶窗漏进暖橙黄昏斜光，带有细腻胶片颗粒感与慵懒摩登气息",
+  },
+];
+
+function _renderTryonCustomPresetsHtml() {
+  const custom = Array.isArray((ui.settings || {}).tryon_scene_presets) ? ui.settings.tryon_scene_presets : [];
+  if (!custom.length) {
+    return `<p class="field-hint" style="margin:4px 0 0;">尚无自定义预设；在上方输入喜欢的提示词后可一键保存复用。</p>`;
+  }
+  return `<div class="tryon-preset-grid">
+    ${custom
+      .map(
+        (p) => `<span class="tryon-custom-chip">
+          <button class="tryon-custom-chip-pick" type="button" data-tryon-preset="${escapeHtml(p.value || "")}" title="${escapeHtml(p.value || "")}">${escapeHtml(p.label || "自定义预设")}</button>
+          <button class="tryon-custom-chip-del" type="button" data-del-tryon-preset="${escapeHtml(p.id || "")}" title="删除此预设" aria-label="删除预设">✕</button>
+        </span>`
+      )
+      .join("")}
+  </div>`;
+}
+
+function openTryonStudioModal(outfitId, source = "lookbook") {
+  const outfit = (ui.outfits || []).find((x) => x.id === outfitId) || { id: outfitId, name: "当前套装" };
+  const chipsHtml = BUILTIN_TRYON_SCENE_PRESETS
+    .map(
+      (p) =>
+        `<button class="btn btn-sm" type="button" data-tryon-preset="${escapeHtml(p.value)}" title="${escapeHtml(p.value)}" style="font-size:12px;">${escapeHtml(p.label)}</button>`
+    )
+    .join("");
+
+  openModal(
+    `
+    <div class="modal-header">
+      <div>
+        <p class="eyebrow">PORTRAIT ART DIRECTION</p>
+        <h3 class="serif-title" style="font-size:24px;">${outfit.tryon_media_id ? "重绘套装立绘" : "生成套装立绘"} · ${escapeHtml(outfit.name || "")}</h3>
+      </div>
+      <button class="modal-close" id="btn-modal-close" type="button">✕</button>
+    </div>
+    <p class="field-hint" style="margin-bottom:14px;">
+      留空时将由 AI 根据本套穿搭的风格与色系自动策划不重样的专属局部置景与姿态；也可以填写你想看的场景或氛围偏好，并保存为常用预设。
+    </p>
+    <div class="field-group">
+      <label class="field-label" for="tryon-scene-note">场景 / 姿态 / 光影偏好（选填）</label>
+      <textarea id="tryon-scene-note" rows="3" placeholder="留空自动智能策划，例如：雨夜路灯与水洼倒影、中式烟雨竹廊、赛博霓虹天台…"></textarea>
+      <div class="tryon-save-preset-row">
+        <input id="tryon-preset-name" type="text" maxlength="16" placeholder="预设名称（如：樱花神社黄昏，留空自动截取）" />
+        <button class="btn btn-sm" id="btn-save-tryon-preset" type="button">保存为预设</button>
+      </div>
+    </div>
+    <div class="field-group">
+      <label class="field-label">我的自定义预设</label>
+      <div id="tryon-custom-presets-box">${_renderTryonCustomPresetsHtml()}</div>
+    </div>
+    <div class="field-group" style="margin-bottom:4px;">
+      <label class="field-label">内置风格灵感（共 ${BUILTIN_TRYON_SCENE_PRESETS.length} 套 · 点击填入，可再修改）</label>
+      <div class="tryon-preset-grid">${chipsHtml}</div>
+    </div>
+  `,
+    `
+    <button class="btn btn-ghost" id="btn-modal-close-footer" type="button">取消</button>
+    <button class="btn btn-primary" id="btn-confirm-tryon" data-tryon-oid="${escapeHtml(outfitId)}" data-tryon-source="${escapeHtml(source)}" type="button">${outfit.tryon_media_id ? "立即重绘立绘" : "立即生成立绘"}</button>
+  `
+  );
+}
+
 function openCardStudioModal() {
   const d = ui.cardDraft || {};
   const isOutfit = d.kind === "outfit";

@@ -163,12 +163,48 @@ function renderLookbookView() {
     )
     .join("");
 
+  const lookPortraits = (ui.photos || []).filter((ph) => ph.outfit_id === look.id && ph.mode === "portrait");
+  const hasPortraitHistory = lookPortraits.length > 0;
+  const portraitHistoryTrayHtml =
+    showPortrait && ui.lookbookPortraitDrawerOpen && hasPortraitHistory
+      ? `<div class="portrait-history-tray" role="region" aria-label="历史立绘切换">
+           <div class="portrait-history-head">
+             <span class="portrait-history-title">历史立绘 · 共 ${lookPortraits.length} 版</span>
+             <div style="display:flex;align-items:center;gap:6px;">
+               <button class="poster-edit-pill" data-hero-gen-tryon="${escapeHtml(look.id)}" type="button">+ 生成新版</button>
+               <button class="poster-edit-pill" data-toggle-portrait-history="close" type="button" aria-label="收起历史立绘">✕</button>
+             </div>
+           </div>
+           <div class="portrait-history-strip">
+             ${lookPortraits
+               .map((ph, pi) => {
+                 const isCurrent = ph.media_id === look.tryon_media_id;
+                 const extraMeta = (ph.extra && ph.extra.poster_meta) || {};
+                 const label = extraMeta.theme_zh || ph.intent || `第 ${lookPortraits.length - pi} 版`;
+                 return `<button class="portrait-history-card ${isCurrent ? "is-current" : ""}" data-select-outfit-portrait="${escapeHtml(ph.id)}" data-outfit-id="${escapeHtml(look.id)}" type="button" title="${escapeHtml(label)} · ${escapeHtml(formatTime(ph.created_at))}">
+                   <div class="portrait-history-thumb">
+                     <img data-media-id="${escapeHtml(ph.media_id)}" data-thumb="260" alt="${escapeHtml(label)}" />
+                     ${isCurrent ? `<span class="portrait-history-badge">当前</span>` : ""}
+                   </div>
+                   <div class="portrait-history-meta">
+                     <span class="portrait-history-name">${escapeHtml(label)}</span>
+                     <span class="portrait-history-time tabular">${escapeHtml(formatTime(ph.created_at).slice(5, 16))}</span>
+                   </div>
+                 </button>`;
+               })
+               .join("")}
+           </div>
+         </div>`
+      : "";
+
   const topLeftControls = showPortrait
     ? `<div class="hero-stage-top-left">
          <div class="poster-style-pills" aria-label="画报排版风格">${stylePills}</div>
          <button class="poster-edit-pill" data-edit-poster-meta="${escapeHtml(look.id)}" type="button" title="自定义画报主题名、英文大字与配色">编辑主题字</button>
+         ${hasPortraitHistory ? `<button class="poster-edit-pill ${ui.lookbookPortraitDrawerOpen ? "active" : ""}" data-toggle-portrait-history="toggle" type="button" title="查看并切换该套装的历史生成立绘">历史立绘 (${lookPortraits.length})</button>` : ""}
          <button class="poster-edit-pill poster-replay-pill" data-replay-lookbook-intro="1" type="button" title="重放完整三段式分镜开场动画">▸ 重放动画</button>
-       </div>`
+       </div>
+       ${portraitHistoryTrayHtml}`
     : "";
 
   const mediaToggleHtml = hasPortrait
@@ -343,7 +379,7 @@ function renderLookbookView() {
     )
     .join("");
 
-  const lookPhotos = ui.photos.filter((ph) => ph.outfit_id === look.id);
+  const lookPhotos = ui.photos.filter((ph) => ph.outfit_id === look.id && ph.mode !== "portrait");
   const deckPreview = lookPhotos.slice(0, 4);
   const deckCardsHtml = deckPreview.length
     ? deckPreview
@@ -536,6 +572,13 @@ async function openLightbox(index) {
   const dataUrl = await loadMediaDataUrl(photo.media_id, 0);
   if (ui.lightboxIndex === idx && dataUrl) img.src = dataUrl;
 
+  const matchedOutfit = photo.outfit_id ? (ui.outfits || []).find((o) => o.id === photo.outfit_id) : null;
+  const isCurrentPortrait = Boolean(photo.mode === "portrait" && matchedOutfit && matchedOutfit.tryon_media_id === photo.media_id);
+  const portraitApplyBtnHtml =
+    photo.mode === "portrait" && photo.outfit_id
+      ? `<button class="btn btn-sm" style="width:100%;margin-bottom:8px;background:${isCurrentPortrait ? "rgba(215,180,132,0.22)" : "rgba(215,180,132,0.88)"};color:${isCurrentPortrait ? "#e5cca3" : "#1c1917"};border-color:rgba(215,180,132,0.5);" data-select-outfit-portrait="${escapeHtml(photo.id)}" data-outfit-id="${escapeHtml(photo.outfit_id)}" type="button" ${isCurrentPortrait ? "disabled" : ""}>${isCurrentPortrait ? "当前套装使用中" : "设为该套装当前立绘"}</button>`
+      : "";
+
   meta.innerHTML = `
     <p class="eyebrow">${escapeHtml(photoModeLabel(photo.mode))}</p>
     <h3 class="serif-title" style="font-size:24px;color:#faf8f5;">${escapeHtml(photo.outfit_name || "日常摄影作品")}</h3>
@@ -546,6 +589,7 @@ async function openLightbox(index) {
     </div>
     ${photo.intent ? `<p style="font-size:13px;line-height:1.6;color:#ebe4da;">${escapeHtml(photo.intent)}</p>` : ""}
     <div style="margin-top:6px;">
+      ${portraitApplyBtnHtml}
       <button class="btn btn-sm" style="width:100%;background:rgba(255,255,255,0.12);color:#faf8f5;border-color:rgba(255,255,255,0.22);" data-dl-media="${escapeHtml(photo.media_id)}" data-dl-name="${escapeHtml((photo.outfit_name || photoModeLabel(photo.mode)) + "_" + String(photo.id || "").slice(0, 6))}" type="button">下载原图</button>
     </div>
     <div style="margin-top:auto;padding-top:16px;border-top:1px solid rgba(255,255,255,0.12);">

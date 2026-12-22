@@ -5146,6 +5146,202 @@ button:disabled {
   }
 }
 
+/* ---- Lookbook Historical Portrait Switcher Tray ---- */
+.poster-edit-pill.active {
+  background: var(--ink-primary);
+  color: #faf8f5;
+  border-color: var(--ink-primary);
+}
+
+.portrait-history-tray {
+  position: absolute;
+  top: 56px;
+  left: 16px;
+  z-index: 26;
+  width: min(460px, calc(100% - 32px));
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(24, 21, 18, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 18px 42px rgba(15, 12, 10, 0.34);
+  color: #faf8f5;
+}
+
+.portrait-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.portrait-history-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #f3ece1;
+}
+
+.portrait-history-tray .poster-edit-pill {
+  background: rgba(255, 255, 255, 0.1);
+  color: #faf8f5;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.portrait-history-tray .poster-edit-pill:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.portrait-history-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+
+.portrait-history-card {
+  flex: 0 0 96px;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 4px;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+}
+
+.portrait-history-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(215, 180, 132, 0.72);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.portrait-history-card.is-current {
+  border-color: #d7b484;
+  background: rgba(215, 180, 132, 0.18);
+  box-shadow: 0 0 0 1px rgba(215, 180, 132, 0.45);
+}
+
+.portrait-history-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 5px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.portrait-history-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.portrait-history-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  background: #d7b484;
+  color: #1c1917;
+  letter-spacing: 0.04em;
+}
+
+.portrait-history-meta {
+  margin-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.portrait-history-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: #faf8f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.portrait-history-time {
+  font-size: 10px;
+  color: rgba(243, 236, 225, 0.64);
+}
+
+/* ---- Tryon Studio Scene Presets ---- */
+.tryon-save-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tryon-save-preset-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.tryon-preset-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tryon-custom-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(154, 123, 86, 0.45);
+  border-radius: 999px;
+  background: rgba(154, 123, 86, 0.1);
+  overflow: hidden;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.tryon-custom-chip:hover {
+  border-color: var(--accent-bronze);
+  background: rgba(154, 123, 86, 0.16);
+}
+
+.tryon-custom-chip-pick {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12px;
+  padding: 5px 8px 5px 12px;
+  cursor: pointer;
+}
+
+.tryon-custom-chip-del {
+  appearance: none;
+  border: none;
+  border-left: 1px solid rgba(154, 123, 86, 0.28);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  padding: 5px 8px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.tryon-custom-chip-del:hover {
+  color: var(--accent-crimson);
+  background: rgba(164, 58, 58, 0.08);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

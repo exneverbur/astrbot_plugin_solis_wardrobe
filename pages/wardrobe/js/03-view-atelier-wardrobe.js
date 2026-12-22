@@ -403,7 +403,9 @@ function renderJournalView() {
     return true;
   });
 
-  const modeOpts = `<option value="">全部摄影模式</option>` + Object.entries(ui.schema.photo_modes || {})
+  const modeOpts = `<option value="">全部摄影模式</option>`
+    + `<option value="portrait" ${jf.mode === "portrait" ? "selected" : ""}>套装立绘</option>`
+    + Object.entries(ui.schema.photo_modes || {})
     .map(([k, v]) => `<option value="${escapeHtml(k)}" ${jf.mode === k ? "selected" : ""}>${escapeHtml(v.label)}</option>`)
     .join("");
   const outfitOpts = `<option value="">全部关联穿搭</option>` + ui.outfits
@@ -435,7 +437,14 @@ function renderJournalView() {
               ${p.provider_name ? `<div style="margin-bottom:8px;">${renderEditorialBadge("SHOT ON", p.provider_name, { accent: true, title: `生成模型：${p.provider_name}` })}</div>` : ""}
               <div class="card-actions">
                 ${curTab === "active"
-                  ? `<button class="btn btn-sm btn-ghost" data-open-photo="${idx}" type="button">精览详情</button>
+                  ? `${p.mode === "portrait" && p.outfit_id
+                      ? (() => {
+                          const mo = (ui.outfits || []).find((o) => o.id === p.outfit_id);
+                          const isCur = Boolean(mo && mo.tryon_media_id === p.media_id);
+                          return `<button class="btn btn-sm ${isCur ? "btn-ghost" : "btn-accent"}" data-select-outfit-portrait="${escapeHtml(p.id)}" data-outfit-id="${escapeHtml(p.outfit_id)}" type="button" ${isCur ? "disabled" : ""}>${isCur ? "当前立绘" : "设为立绘"}</button>`;
+                        })()
+                      : ""}
+                     <button class="btn btn-sm btn-ghost" data-open-photo="${idx}" type="button">精览详情</button>
                      <button class="btn btn-sm btn-ghost" data-dl-media="${escapeHtml(p.media_id)}" data-dl-name="${escapeHtml((p.outfit_name || photoModeLabel(p.mode)) + "_" + String(p.id || "").slice(0, 6))}" type="button">下载原图</button>
                      <button class="btn btn-sm btn-ghost" style="color:var(--accent-crimson);" data-del-photo="${escapeHtml(p.id)}" type="button">删除</button>`
                   : `<button class="btn btn-sm btn-ghost" data-restore-photo="${escapeHtml(p.id)}" type="button">恢复作品</button>

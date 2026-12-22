@@ -1592,11 +1592,15 @@ class RelayProviderMockTests(unittest.TestCase):
                     asyncio.run(service.generate_tryon_for_outfit(green_outfit["id"]))
                     asyncio.run(service.generate_tryon_for_outfit(green_outfit["id"]))
                 self.assertIn("品红幕", prompts_seen[0])
-                self.assertIn("本次立绘姿态指引：", prompts_seen[0])
-                self.assertIn("本次立绘姿态指引：", prompts_seen[1])
-                p0 = prompts_seen[0].split("本次立绘姿态指引：", 1)[1].splitlines()[0]
-                p1 = prompts_seen[1].split("本次立绘姿态指引：", 1)[1].splitlines()[0]
+                self.assertIn("【本次专属置景与光影策划】", prompts_seen[0])
+                self.assertIn("人物姿态：", prompts_seen[0])
+                self.assertIn("人物姿态：", prompts_seen[1])
+                p0 = prompts_seen[0].split("人物姿态：", 1)[1].splitlines()[0]
+                p1 = prompts_seen[1].split("人物姿态：", 1)[1].splitlines()[0]
                 self.assertNotEqual(p0, p1)
+                s0 = prompts_seen[0].split("局部置景：", 1)[1].splitlines()[0]
+                s1 = prompts_seen[1].split("局部置景：", 1)[1].splitlines()[0]
+                self.assertNotEqual(s0, s1)
             finally:
                 storage.close()
 
@@ -1893,11 +1897,14 @@ class RelayProviderMockTests(unittest.TestCase):
                 install_starter_wardrobe(storage, media)
                 target = storage.list_outfits()[0]
                 vlm_calls = 0
+                text_plan_calls = 0
 
                 async def _fake_gen(self_prov, req):
                     from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
                     self.assertEqual(req.aspect_ratio, "4:3")
-                    self.assertIn("微景浮岛", req.prompt)
+                    self.assertIn("华丽多层次局部主题置景", req.prompt)
+                    self.assertIn("【本次专属置景与光影策划】", req.prompt)
+                    self.assertIn("复古拱窗切面", req.prompt)
                     im = Image.new("RGB", (800, 600), (255, 0, 255))
                     dr = ImageDraw.Draw(im)
                     dr.rectangle([260, 60, 540, 540], fill=(245, 225, 215))
@@ -1906,7 +1913,18 @@ class RelayProviderMockTests(unittest.TestCase):
                     return ImageGenResult(ok=True, image_bytes=b.getvalue(), ext="png", provider_label="mock")
 
                 async def _fake_vlm(pid: str, prompt: str, path: str) -> str:
-                    nonlocal vlm_calls
+                    nonlocal vlm_calls, text_plan_calls
+                    if not path:
+                        text_plan_calls += 1
+                        return json.dumps(
+                            {
+                                "tag": "复古拱窗切面",
+                                "scene": "半扇复古拱窗切面与午后斜光",
+                                "pose": "侧身倚窗回眸",
+                                "lighting": "通透斜射暖光",
+                            },
+                            ensure_ascii=False,
+                        )
                     vlm_calls += 1
                     return json.dumps(
                         {
@@ -1926,6 +1944,7 @@ class RelayProviderMockTests(unittest.TestCase):
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
                     updated = asyncio.run(service.generate_tryon_for_outfit(target["id"]))
 
+                self.assertEqual(text_plan_calls, 1)
                 self.assertEqual(vlm_calls, 1)
                 pm = updated.get("poster_meta") or {}
                 self.assertEqual(len(pm.get("theme_zh", "")), 5)
@@ -2349,6 +2368,76 @@ class RelayProviderMockTests(unittest.TestCase):
                     self.assertEqual(ret_wear, "")
                     active_now = storage.get_active_outfit("s1")
                     self.assertEqual(active_now["id"], target_outfit["id"])
+            finally:
+                storage.close()
+
+    def test_portrait_archived_to_gallery_and_switchable(self) -> None:
+        """Regenerating a portrait archives both old and new versions into photos, and select_outfit_portrait switches them cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = WardrobeStorage(root / "w.db")
+            media = MediaStore(root / "m")
+            svc = WardrobeService(storage, media)
+            try:
+                g_dress = storage.save_garment(
+                    {"name": "夜空连衣裙", "slot": "dress", "media_id": media.save_bytes("garments", _sample_png((40, 50, 120)))}
+                )
+                outfit = asyncio.run(
+                    svc.save_outfit_with_collage({"name": "星夜礼服"}, {"dress": g_dress["id"]})
+                )
+                # Simulate a pre-existing legacy portrait not yet in photos
+                legacy_mid = media.save_bytes("tryon", _sample_png((80, 90, 160)))
+                legacy_face = media.save_bytes("tryon", _sample_png((82, 92, 162)))
+                storage.update_outfit_media(
+                    outfit["id"],
+                    tryon_media_id=legacy_mid,
+                    detail_media_ids={"face": legacy_face},
+                    poster_meta={"theme_zh": "旧版星夜", "theme_en": "LEGACY NIGHT", "poster_style": "romantic_serif"},
+                )
+
+                # Mock image gen + vision + text planner for generating a new portrait
+                new_img = _sample_png((200, 140, 180))
+                async def _fake_gen(role, req):
+                    return types.SimpleNamespace(ok=True, image_bytes=new_img, provider_label="mock-cam", error="")
+
+                async def _fake_plan(o, lines, extra_note=""):
+                    return ("局部置景：雕花石栏", "雨夜石栏")
+
+                async def _fake_cut(mid, o):
+                    return (
+                        {"face": [0.3, 0.1, 0.7, 0.35]},
+                        {"theme_zh": "新版雨夜", "theme_en": "RAINY NIGHT", "keywords": ["RAIN"], "poster_style": "oriental_ink", "accent_hex": "#334466"},
+                    )
+
+                with patch.object(svc, "_generate_image_with_failover", _fake_gen), \
+                     patch.object(svc, "_plan_tryon_art_direction", _fake_plan), \
+                     patch.object(svc, "_analyze_portrait_cut_and_poster", _fake_cut):
+                    updated = asyncio.run(svc.generate_tryon_for_outfit(outfit["id"], extra_note="雨夜"))
+
+                new_mid = updated["tryon_media_id"]
+                self.assertNotEqual(new_mid, legacy_mid)
+                self.assertEqual(updated["poster_meta"]["theme_zh"], "新版雨夜")
+
+                portraits = storage.list_photos(outfit_id=outfit["id"], mode="portrait")
+                self.assertEqual(len(portraits), 2)
+                by_mid = {p["media_id"]: p for p in portraits}
+                self.assertIn(legacy_mid, by_mid)
+                self.assertIn(new_mid, by_mid)
+                self.assertEqual(by_mid[new_mid]["extra"]["poster_meta"]["theme_zh"], "新版雨夜")
+
+                # Switch back to legacy portrait
+                switched = storage.select_outfit_portrait(outfit["id"], by_mid[legacy_mid]["id"])
+                self.assertIsNotNone(switched)
+                assert switched is not None
+                self.assertEqual(switched["tryon_media_id"], legacy_mid)
+                self.assertEqual(switched["detail_media_ids"].get("face"), legacy_face)
+                self.assertEqual(switched["poster_meta"].get("theme_zh"), "旧版星夜")
+
+                # Referenced media IDs must protect both active and archived portrait detail crops
+                refs = storage.referenced_media_ids()
+                self.assertIn(legacy_mid, refs)
+                self.assertIn(new_mid, refs)
+                self.assertIn(legacy_face, refs)
             finally:
                 storage.close()
 
