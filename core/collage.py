@@ -551,17 +551,35 @@ def _filter_small_connected_components(mask: np.ndarray, min_pixels: int) -> np.
 
 
 _ORT_SESSION_CACHE: dict[str, Any] = {}
+_PLUGIN_DATA_NAME = "astrbot_plugin_solis_wardrobe"
 
 
-def get_rembg_status(model_name: str = "isnet-anime") -> dict[str, Any]:
+def _resolve_models_dir(models_dir: Path | str | None = None) -> Path:
+    """Always store local AI cutout weights inside AstrBot's plugin data directory."""
+    if models_dir:
+        return Path(models_dir)
+    try:
+        from astrbot.api.star import StarTools
+
+        return Path(StarTools.get_data_dir(_PLUGIN_DATA_NAME)) / "models"
+    except Exception:
+        from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+        return Path(get_astrbot_plugin_data_path()) / _PLUGIN_DATA_NAME / "models"
+
+
+def get_rembg_status(
+    model_name: str = "isnet-anime",
+    *,
+    models_dir: Path | str | None = None,
+) -> dict[str, Any]:
     """Check whether lightweight ``onnxruntime`` and the selected ONNX weights are ready (never downloads)."""
     import importlib.util
-    import os
 
     clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
     installed = importlib.util.find_spec("onnxruntime") is not None
-    u2net_home = Path(os.environ.get("U2NET_HOME") or (Path.home() / ".u2net"))
-    model_path = u2net_home / f"{clean_model}.onnx"
+    base_dir = _resolve_models_dir(models_dir)
+    model_path = base_dir / f"{clean_model}.onnx"
     model_ready = bool(installed and model_path.is_file() and model_path.stat().st_size > 1024 * 1024)
     return {
         "installed": installed,
@@ -571,11 +589,15 @@ def get_rembg_status(model_name: str = "isnet-anime") -> dict[str, Any]:
     }
 
 
-def _get_ort_session(model_name: str) -> Any:
+def _get_ort_session(
+    model_name: str,
+    *,
+    models_dir: Path | str | None = None,
+) -> Any:
     """Load and cache an ``onnxruntime.InferenceSession`` for the selected ONNX cutout model."""
     import onnxruntime as ort  # type: ignore
 
-    status = get_rembg_status(model_name)
+    status = get_rembg_status(model_name, models_dir=models_dir)
     model_path = Path(status["model_path"])
     if not (model_path.is_file() and model_path.stat().st_size > 1024 * 1024):
         raise FileNotFoundError(f"未找到本地 ONNX 模型权重：{model_path}")
@@ -674,11 +696,12 @@ def _download_rembg_weights_atomic(
 def prepare_rembg_model(
     model_name: str = "isnet-anime",
     *,
+    models_dir: Path | str | None = None,
     proxy: str = "",
     force_redownload: bool = False,
     progress_cb: Any = None,
 ) -> dict[str, Any]:
-    """Explicitly install optional ``rembg``/``onnxruntime`` (if missing) and download ONNX weights ONLY after user confirmation."""
+    """Explicitly install optional ``onnxruntime`` (if missing) and download ONNX weights ONLY after user confirmation."""
     import importlib
     import shutil
     import subprocess
@@ -693,7 +716,7 @@ def prepare_rembg_model(
 
     clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
     proxy_clean = str(proxy or "").strip()
-    status = get_rembg_status(clean_model)
+    status = get_rembg_status(clean_model, models_dir=models_dir)
     installed_now = False
 
     if not status["installed"]:
@@ -731,7 +754,7 @@ def prepare_rembg_model(
                 last_err = str(exc)
 
         importlib.invalidate_caches()
-        if not install_ok and not get_rembg_status(clean_model)["installed"]:
+        if not install_ok and not get_rembg_status(clean_model, models_dir=models_dir)["installed"]:
             return {
                 **status,
                 "ok": False,
@@ -750,7 +773,7 @@ def prepare_rembg_model(
                 clean_model, model_path, proxy=proxy_clean, progress_cb=_report
             )
         except Exception as exc:
-            updated = get_rembg_status(clean_model)
+            updated = get_rembg_status(clean_model, models_dir=models_dir)
             return {
                 **updated,
                 "ok": False,
@@ -760,19 +783,24 @@ def prepare_rembg_model(
     _report(94, f"正在加载并校验 {clean_model} 推理会话")
     try:
         importlib.invalidate_caches()
-        _get_ort_session(clean_model)
-        updated = get_rembg_status(clean_model)
+        _get_ort_session(clean_model, models_dir=models_dir)
+        updated = get_rembg_status(clean_model, models_dir=models_dir)
         _report(100, "本机 AI 视觉抠图已就绪")
         return {**updated, "ok": True, "installed_now": installed_now}
     except Exception as exc:
-        updated = get_rembg_status(clean_model)
+        updated = get_rembg_status(clean_model, models_dir=models_dir)
         return {**updated, "ok": False, "error": f"初始化本机 AI 抠图模型失败：{exc}"}
 
 
-def keyout_portrait_with_rembg(image_bytes: bytes, *, model_name: str = "isnet-anime") -> bytes:
+def keyout_portrait_with_rembg(
+    image_bytes: bytes,
+    *,
+    model_name: str = "isnet-anime",
+    models_dir: Path | str | None = None,
+) -> bytes:
     """Lightweight pure-onnxruntime semantic cutout (isnet-anime / u2net / u2netp) without heavy rembg deps."""
     clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
-    sess = _get_ort_session(clean_model)
+    sess = _get_ort_session(clean_model, models_dir=models_dir)
     input_name = sess.get_inputs()[0].name
 
     with Image.open(io.BytesIO(image_bytes)) as raw:

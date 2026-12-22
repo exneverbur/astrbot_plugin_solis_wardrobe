@@ -190,6 +190,7 @@ class WardrobeService:
     ) -> None:
         self.storage = storage
         self.media = media
+        self.models_dir = self.media.root_dir.parent / "models"
         self._max_concurrency = max(1, int(max_concurrency))
         self._photo_provider_cache: tuple[str, RelayImageProvider] | None = None
         self._extract_provider_cache: tuple[str, RelayImageProvider] | None = None
@@ -1870,11 +1871,14 @@ class WardrobeService:
                     used_ai_cutout = True
                 except Exception:
                     cutout_bytes = None
-            elif cut_mode == "rembg" and get_rembg_status(rembg_model).get("installed"):
+            elif cut_mode == "rembg" and get_rembg_status(rembg_model, models_dir=self.models_dir).get("installed"):
                 self._update_task(tid, progress=68, stage=f"本机 AI 模型（{rembg_model}）抠图中")
                 try:
                     cutout_bytes = await asyncio.to_thread(
-                        keyout_portrait_with_rembg, res.image_bytes, model_name=rembg_model
+                        keyout_portrait_with_rembg,
+                        res.image_bytes,
+                        model_name=rembg_model,
+                        models_dir=self.models_dir,
                     )
                     used_ai_cutout = True
                 except Exception:

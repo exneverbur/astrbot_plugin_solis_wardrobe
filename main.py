@@ -15,7 +15,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.message_components import Image as MsgImage
 from astrbot.api.message_components import Plain
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 
 from .core.card_styles import load_external_card_styles
 from .core.constants import PHOTO_MODES, is_changeable_location
@@ -27,19 +27,16 @@ from .web.api import register_wardrobe_web_apis
 from .web.auth import WardrobeAuth
 
 PLUGIN_NAME = "astrbot_plugin_solis_wardrobe"
-DATA_DIR_ENV = "SOLIS_WARDROBE_DATA_DIR"
 
 
-def _resolve_data_dir(plugin_dir: Path) -> Path:
-    override = (os.environ.get(DATA_DIR_ENV) or "").strip()
-    if override:
-        return Path(override)
+def _resolve_data_dir() -> Path:
+    """Resolve AstrBot's official plugin data directory (data/plugin_data/astrbot_plugin_solis_wardrobe)."""
     try:
+        return Path(StarTools.get_data_dir(PLUGIN_NAME))
+    except Exception:
         from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
         return Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
-    except Exception:
-        return plugin_dir / "data"
 
 
 def _extract_command_body(raw_text: str, cmd_names: tuple[str, ...]) -> str:
@@ -111,7 +108,8 @@ class SolisWardrobePlugin(Star):
         self.config = config if config is not None else {}
         self.logger = logger
         self.plugin_dir = Path(__file__).resolve().parent
-        self.data_dir = _resolve_data_dir(self.plugin_dir)
+        self.data_dir = _resolve_data_dir()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.storage = WardrobeStorage(self.data_dir / "wardrobe.db")
         self.media = MediaStore(self.data_dir / "media")

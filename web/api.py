@@ -226,7 +226,8 @@ class WardrobeWebController:
                     "max_author_len": MAX_AUTHOR_NAME_LEN,
                     "font_status": check_cjk_font_status(),
                     "rembg_status": get_rembg_status(
-                        str(((svc.storage.get_settings().get("portrait_cutout") or {}).get("rembg_model")) or "isnet-anime")
+                        str(((svc.storage.get_settings().get("portrait_cutout") or {}).get("rembg_model")) or "isnet-anime"),
+                        models_dir=svc.models_dir,
                     ),
                     "safety_defaults": {
                         "anchor_template": DEFAULT_SAFETY_ANCHOR_TEMPLATE,
@@ -1272,6 +1273,7 @@ class WardrobeWebController:
             res = await asyncio.to_thread(
                 prepare_rembg_model,
                 model_name,
+                models_dir=svc.models_dir,
                 proxy=rembg_proxy,
                 force_redownload=bool(payload.get("force_redownload", False)),
                 progress_cb=lambda pct, stg: svc._update_task(tid, progress=pct, stage=stg),
