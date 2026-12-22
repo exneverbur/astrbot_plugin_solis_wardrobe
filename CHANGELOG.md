@@ -1,3 +1,9 @@
+## 1.2.1
+
+### 规范与修复
+
+- 固定使用 AstrBot 官方插件数据目录（`data/plugin_data/astrbot_plugin_solis_wardrobe`），并将本机 AI 抠图权重统一存放在该目录下的 `models/` 子目录，便于备份与迁移。
+
 ## 1.2.0
 
 ### 新增与优化
