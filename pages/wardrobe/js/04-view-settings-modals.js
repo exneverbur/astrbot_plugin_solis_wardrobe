@@ -37,7 +37,7 @@ function renderSettingsView() {
   }
 
   const primaryThumb = p.primary_ref_media_id
-    ? `<img data-media-id="${escapeHtml(p.primary_ref_media_id)}" data-thumb="180" data-zoom-media="${escapeHtml(p.primary_ref_media_id)}" title="点击放大查看人物参考图" style="width:52px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--hairline);" alt="主参考图" />`
+    ? `<img data-media-id="${escapeHtml(p.primary_ref_media_id)}" data-sw-thumb-px="180" data-zoom-media="${escapeHtml(p.primary_ref_media_id)}" title="点击放大查看人物参考图" style="width:52px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--hairline);" alt="主参考图" />`
     : "";
 
   const enabledPresetNames = Object.entries((s.photo_presets || ui.schema.photo_modes || {}))
@@ -67,7 +67,7 @@ function renderSettingsView() {
           <div class="summary-kv-row"><span class="summary-kv-key">档案名称</span><span class="summary-kv-val">${escapeHtml(p.name || "默认形象档案")}（共 ${(ui.profiles || [p]).length} 套）</span></div>
           <div class="summary-kv-row"><span class="summary-kv-key">画风与性别</span><span class="summary-kv-val">${p.art_style === "realistic" ? "三次元写实" : "二次元插画"} · ${p.gender === "male" ? "成年男性" : "成年女性"}</span></div>
           <div class="summary-kv-row"><span class="summary-kv-key">参考图片</span><span class="summary-kv-val tabular">${(p.ref_media_ids || []).length} 张</span></div>
-          <div class="summary-kv-row"><span class="summary-kv-key">外貌设定</span><span class="summary-kv-val">${escapeHtml(p.appearance_text || "尚未填写")}</span></div>
+          <div class="summary-kv-row"><span class="summary-kv-key">外貌设定</span><span class="summary-kv-val" title="${escapeHtml(p.appearance_text || "")}">${escapeHtml(p.appearance_text || "尚未填写")}</span></div>
         </div>
         <div class="summary-actions">
           <button class="btn btn-primary" id="btn-open-profile-modal" type="button">管理与切换形象档案</button>
@@ -158,7 +158,7 @@ function openProfileModal() {
         .map((mid, idx) => {
           const isPrimary = mid === p.primary_ref_media_id || (idx === 0 && !p.primary_ref_media_id);
           return `<div class="ref-thumb-item ${isPrimary ? "primary" : ""}">
-            <img data-media-id="${escapeHtml(mid)}" data-thumb="280" data-zoom-media="${escapeHtml(mid)}" title="点击放大查看参考原图" alt="人物参考图" />
+            <img data-media-id="${escapeHtml(mid)}" data-sw-thumb-px="280" data-zoom-media="${escapeHtml(mid)}" title="点击放大查看参考原图" alt="人物参考图" />
             <div class="ref-thumb-actions">
               <button type="button" data-set-primary-ref="${escapeHtml(mid)}">${isPrimary ? "主参考 · #1" : "设为主图"}</button>
               <button type="button" data-del-ref="${escapeHtml(mid)}">移除</button>
@@ -271,7 +271,7 @@ function openTurnaroundModal() {
                 return `
                   <button type="button" class="ta-replace-card ${isSelected ? "selected" : ""}" data-ta-replace-pick="${escapeHtml(mid)}">
                     <div class="ta-replace-thumb">
-                      <img data-media-id="${escapeHtml(mid)}" data-thumb="280" alt="${badge}" />
+                      <img data-media-id="${escapeHtml(mid)}" data-sw-thumb-px="280" alt="${badge}" />
                     </div>
                     <div class="ta-replace-meta">
                       <span>${badge}</span>
@@ -297,7 +297,7 @@ function openTurnaroundModal() {
       </div>
 
       <div class="ta-result-preview">
-        <img data-media-id="${escapeHtml(draft.resultMediaId)}" data-thumb="0" data-zoom-media="${escapeHtml(draft.resultMediaId)}" title="点击放大查看四视图原图" alt="生成的角色四视图" />
+        <img data-media-id="${escapeHtml(draft.resultMediaId)}" data-sw-thumb-px="0" data-zoom-media="${escapeHtml(draft.resultMediaId)}" title="点击放大查看四视图原图" alt="生成的角色四视图" />
       </div>
 
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">
@@ -329,7 +329,7 @@ function openTurnaroundModal() {
   const pickedMidsThumbs = (draft.sourceMediaIds || []).map(
     (mid) => `
       <div class="ta-ref-item is-library">
-        <img data-media-id="${escapeHtml(mid)}" data-thumb="240" alt="历史资产" />
+        <img data-media-id="${escapeHtml(mid)}" data-sw-thumb-px="240" alt="历史资产" />
         <button class="ta-ref-del" type="button" data-ta-del-lib-ref="${escapeHtml(mid)}" title="移除此引用">✕</button>
         <span class="ta-ref-tag">已选</span>
       </div>`
@@ -365,7 +365,7 @@ function openTurnaroundModal() {
                 .map((it) => {
                   const selected = (draft.sourceMediaIds || []).includes(it.media_id);
                   return `<button type="button" class="ta-asset-tile ${selected ? "selected" : ""}" data-ta-pick-asset="${escapeHtml(it.media_id)}" title="${escapeHtml(it.media_id)}">
-                    <img data-media-id="${escapeHtml(it.media_id)}" data-thumb="220" alt="历史资产" />
+                    <img data-media-id="${escapeHtml(it.media_id)}" data-sw-thumb-px="220" alt="历史资产" />
                     ${selected ? `<span class="ta-asset-check">✓</span>` : ""}
                   </button>`;
                 })
@@ -885,6 +885,137 @@ function openPolicySecurityModal() {
     </div>
 
     <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    ${(() => {
+      const cutCfg = s.portrait_cutout || {};
+      const cutMode = ["rembg", "remote"].includes(cutCfg.mode) ? cutCfg.mode : "chroma";
+      const rembgModel = cutCfg.rembg_model || "isnet-anime";
+      const remProto = cutCfg.remote_protocol || "rembg_http";
+      const rStat = (ui.schema && ui.schema.rembg_status) || {};
+      const statusText = rStat.installed
+        ? (rStat.model_ready ? `环境已就绪（本地权重已缓存：${rStat.model_name || rembgModel}）` : "已安装 onnxruntime，点击右侧按钮二次确认后下载模型权重")
+        : "尚未安装轻量推理引擎 onnxruntime（约 25MB）；点击右侧按钮二次确认后自动热装并下载权重";
+      const badgeText = cutMode === "remote" ? "远程服务" : cutMode === "rembg" ? (rStat.model_ready ? "本机 AI 就绪" : "待下载权重") : "内置算法";
+      return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <span class="field-label" style="margin:0;">立绘抠图方式</span>
+      <span class="status-pill ${cutMode !== "chroma" ? "status-linked" : "status-muted"}" style="font-size:11px;">${escapeHtml(badgeText)}</span>
+    </div>
+    <div class="field-group" style="margin-bottom:10px;">
+      <label class="field-label" for="cfg-cutout-mode">抠图引擎</label>
+      <select id="cfg-cutout-mode">
+        <option value="chroma" ${cutMode === "chroma" ? "selected" : ""}>自适应幕布抠图（内置算法 · 零依赖）</option>
+        <option value="rembg" ${cutMode === "rembg" ? "selected" : ""}>本机 AI 抠图（ONNX 轻量模型 · 需下载权重）</option>
+        <option value="remote" ${cutMode === "remote" ? "selected" : ""}>远程 AI 抠图服务（HTTP API）</option>
+      </select>
+    </div>
+    <div id="cfg-cutout-preserve-wrap" class="field-group ${cutMode === "chroma" ? "hidden" : ""}" style="margin-bottom:10px;">
+      <label class="check-row" style="margin:0;">
+        <input id="cfg-cutout-preserve-scene" type="checkbox" ${cutCfg.preserve_scene !== false ? "checked" : ""} />
+        <span>保留立绘背景（开启保留场景置景，关闭仅留人物主体）</span>
+      </label>
+    </div>
+
+    <div id="cfg-cutout-rembg-box" class="${cutMode === "rembg" ? "" : "hidden"}" style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;font-size:12px;line-height:1.65;color:var(--ink-secondary);">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-rembg-model">本机视觉模型</label>
+          <select id="cfg-rembg-model">
+            <option value="isnet-anime" ${rembgModel === "isnet-anime" ? "selected" : ""}>isnet-anime（推荐二次元 · 约176MB）</option>
+            <option value="u2net" ${rembgModel === "u2net" ? "selected" : ""}>u2net（通用写实 · 约176MB）</option>
+            <option value="u2netp" ${rembgModel === "u2netp" ? "selected" : ""}>u2netp（轻量低内存 · 约4.7MB）</option>
+          </select>
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-rembg-proxy">下载代理（选填，留空自动试国内镜像）</label>
+          <input id="cfg-rembg-proxy" type="text" placeholder="如 http://127.0.0.1:7890" value="${escapeHtml(cutCfg.rembg_proxy || "")}" />
+        </div>
+      </div>
+      <div><strong>注意事项：</strong>首次确认启用需下载所选 ONNX 权重（<code>isnet-anime</code> / <code>u2net</code> 约 176MB，<code>u2netp</code> 仅约 4.7MB）；无显卡 CPU 机器单张推理约 <strong>2~6 秒</strong> 并额外占用约 <strong>200~400MB</strong> 内存（异常时自动回退至自适应幕布抠图）。</div>
+      ${rStat.model_path ? `<div class="field-hint" style="margin:4px 0 0;word-break:break-all;">手动放置路径：<code>${escapeHtml(rStat.model_path)}</code>（下载后放入此处即自动就绪）</div>` : ""}
+      <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span id="rembg-env-status" class="field-hint" style="margin:0;flex:1;min-width:200px;word-break:break-word;">${escapeHtml(statusText)}</span>
+        <button class="btn btn-sm" id="btn-rembg-prepare" data-model-ready="${rStat.model_ready ? "1" : "0"}" type="button">${rStat.model_ready ? "重新下载权重" : "确认并下载 AI 权重"}</button>
+      </div>
+    </div>
+
+    <div id="cfg-cutout-remote-box" class="${cutMode === "remote" ? "" : "hidden"}" style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;font-size:12px;line-height:1.65;color:var(--ink-secondary);">
+      <div style="margin-bottom:8px;"><strong>说明：</strong>将立绘原图交由云端或异地显卡机上的抠图服务处理（不占本机内存与算力），超时或异常时自动回退至自适应幕布抠图。</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-cutout-remote-proto">远程协议类型</label>
+          <select id="cfg-cutout-remote-proto">
+            <option value="rembg_http" ${remProto === "rembg_http" ? "selected" : ""}>自建 rembg HTTP（multipart file）</option>
+            <option value="removebg" ${remProto === "removebg" ? "selected" : ""}>remove.bg 兼容（X-Api-Key + image_file）</option>
+            <option value="custom_json" ${remProto === "custom_json" ? "selected" : ""}>通用 JSON/Base64 接口</option>
+          </select>
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-cutout-remote-model">模型名（选填）</label>
+          <input id="cfg-cutout-remote-model" type="text" placeholder="如：isnet-anime 或留空" value="${escapeHtml(cutCfg.remote_model || "")}" />
+        </div>
+      </div>
+      <div class="field-group" style="margin-bottom:8px;">
+        <label class="field-label" for="cfg-cutout-remote-url">远程接口地址（完整 URL）</label>
+        <input id="cfg-cutout-remote-url" type="text" placeholder="例如：http://127.0.0.1:7000/api/remove 或 https://api.remove.bg/v1.0/removebg" value="${escapeHtml(cutCfg.remote_url || "")}" />
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 90px;gap:10px;margin-bottom:8px;">
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-cutout-remote-key">API Key（选填）</label>
+          <input id="cfg-cutout-remote-key" type="password" placeholder="${cutCfg.remote_api_key_configured ? escapeHtml(cutCfg.remote_api_key_masked || "已配置，留空保持") : "无鉴权可留空"}" value="" />
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-cutout-remote-proxy">代理地址（选填）</label>
+          <input id="cfg-cutout-remote-proxy" type="text" placeholder="如 http://127.0.0.1:7890" value="${escapeHtml(cutCfg.remote_proxy || "")}" />
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label" for="cfg-cutout-remote-timeout">超时(秒)</label>
+          <input id="cfg-cutout-remote-timeout" type="number" min="5" max="180" value="${Number(cutCfg.remote_timeout || 45)}" />
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span id="remote-cutout-test-status" class="field-hint" style="margin:0;">支持直接返回 PNG 字节流或 JSON Base64 响应。</span>
+        <button class="btn btn-sm" id="btn-test-remote-cutout" type="button">测试远程抠图连通性</button>
+      </div>
+    </div>`;
+    })()}
+
+    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    ${(() => {
+      const srCfg = s.standalone_reply || {};
+      const srEnabled = srCfg.enabled !== false;
+      const srUseLlm = srCfg.use_llm === true;
+      const srProvId = String(srCfg.provider_id || "");
+      const provOpts = `<option value="">跟随 AstrBot 当前会话默认模型（推荐）</option>` + (ui.astrbotProviders || [])
+        .map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === srProvId ? "selected" : ""}>${escapeHtml(p.label || p.id)}</option>`)
+        .join("");
+      return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <span class="field-label" style="margin:0;">独立模式对话回复（未联动 SOLIS 时生效）</span>
+      <span class="status-pill ${linked ? "status-muted" : "status-linked"}" style="font-size:11px;">${linked ? "已由 SOLIS 接管" : "当前生效中"}</span>
+    </div>
+    <div style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;">
+      <div class="field-group" style="margin-bottom:8px;">
+        <label class="check-row" style="margin:0;">
+          <input id="cfg-standalone-reply-enabled" type="checkbox" ${srEnabled ? "checked" : ""} />
+          <span>开启文字回复（关闭后拍照类指令仅发送图片、换装静默完成）</span>
+        </label>
+      </div>
+      <div id="cfg-standalone-llm-wrap" class="${srEnabled ? "" : "hidden"}">
+        <div class="field-group" style="margin-bottom:8px;">
+          <label class="check-row" style="margin:0;">
+            <input id="cfg-standalone-reply-llm" type="checkbox" ${srUseLlm ? "checked" : ""} />
+            <span>使用模型按 AstrBot 配置文件人设生成自然语言回复（关闭则发送简洁状态提示）</span>
+          </label>
+        </div>
+        <div id="cfg-standalone-prov-wrap" class="field-group ${srUseLlm ? "" : "hidden"}" style="margin:0;">
+          <label class="field-label" for="cfg-standalone-reply-provider">回复所用模型</label>
+          <select id="cfg-standalone-reply-provider">${provOpts}</select>
+        </div>
+      </div>
+    </div>`;
+    })()}
+
+    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
       <span class="field-label" style="margin:0;">出图合规与防风控提示词</span>
       <button class="btn btn-sm btn-ghost" id="btn-reset-safety-prompt" type="button">恢复默认词条</button>
@@ -1309,7 +1440,7 @@ function openEditGarmentModal(garment) {
     </div>
     <div style="display:grid;grid-template-columns:180px 1fr;gap:22px;align-items:start;">
       <div class="card-media-box" style="aspect-ratio:1/1;border:1px solid var(--hairline);border-radius:var(--radius-md);padding:12px;">
-        <img data-media-id="${escapeHtml(garment.media_id)}" data-thumb="480" alt="${escapeHtml(garment.name)}" />
+        <img data-media-id="${escapeHtml(garment.media_id)}" data-sw-thumb-px="480" alt="${escapeHtml(garment.name)}" />
       </div>
       <div>
         <div class="field-group">
@@ -1408,7 +1539,7 @@ async function openLookbookDetailModal(outfitId) {
   const itemsHtml = (outfit.items || [])
     .map((it) => `
       <div style="display:flex;align-items:center;gap:10px;padding:8px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);">
-        <img data-media-id="${escapeHtml(it.garment.media_id)}" data-thumb="180" style="width:48px;height:48px;object-fit:contain;background:var(--bg-studio);border-radius:4px;" />
+        <img data-media-id="${escapeHtml(it.garment.media_id)}" data-sw-thumb-px="180" style="width:48px;height:48px;object-fit:contain;background:var(--bg-studio);border-radius:4px;" />
         <div>
           <div style="font-size:12px;font-weight:600;">${escapeHtml(it.garment.name)}</div>
           <div class="field-hint">${escapeHtml(slotLabel(it.slot))}</div>
@@ -1420,7 +1551,7 @@ async function openLookbookDetailModal(outfitId) {
     ? outfitPhotos
         .map((p, idx) => `
           <div class="per-outfit-thumb" data-open-outfit-photo="${idx}" title="${escapeHtml(p.intent || photoModeLabel(p.mode))}">
-            <img data-media-id="${escapeHtml(p.media_id)}" data-thumb="360" alt="${escapeHtml(photoModeLabel(p.mode))}" />
+            <img data-media-id="${escapeHtml(p.media_id)}" data-sw-thumb-px="360" alt="${escapeHtml(photoModeLabel(p.mode))}" />
           </div>`)
         .join("")
     : `<p class="field-hint">穿着此套穿搭拍摄的照片尚未留档。</p>`;

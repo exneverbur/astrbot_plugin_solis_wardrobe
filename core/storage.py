@@ -49,6 +49,23 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "garment_text_prompt": DEFAULT_GARMENT_TEXT_PROMPT,
     "tryon_prompt": DEFAULT_TRYON_PROMPT,
     "tryon_scene_presets": [],
+    "portrait_cutout": {
+        "mode": "chroma",  # chroma | rembg | remote
+        "preserve_scene": True,
+        "rembg_model": "isnet-anime",
+        "rembg_proxy": "",
+        "remote_protocol": "rembg_http",  # rembg_http | removebg | custom_json
+        "remote_url": "",
+        "remote_api_key": "",
+        "remote_model": "",
+        "remote_timeout": 45,
+        "remote_proxy": "",
+    },
+    "standalone_reply": {
+        "enabled": True,
+        "use_llm": False,
+        "provider_id": "",
+    },
     "safety_prompt": {
         "enabled": False,
         "anchor_template": DEFAULT_SAFETY_ANCHOR_TEMPLATE,
@@ -406,6 +423,15 @@ class WardrobeStorage:
                 submitted = str(new_block.get("api_key") or "")
                 if submitted == "__KEEP__" or (submitted.startswith("••••") and cur_key):
                     new_block["api_key"] = cur_key
+            cur_cut = current.get("portrait_cutout") or {}
+            new_cut = merged.get("portrait_cutout") or {}
+            if isinstance(new_cut, dict):
+                cur_ck = str(cur_cut.get("remote_api_key") or "")
+                sub_ck = str(new_cut.get("remote_api_key") or "")
+                if sub_ck == "__KEEP__" or (sub_ck.startswith("••••") and cur_ck):
+                    new_cut["remote_api_key"] = cur_ck
+                new_cut.pop("remote_api_key_configured", None)
+                new_cut.pop("remote_api_key_masked", None)
 
         if isinstance((patch or {}).get("providers"), dict) and "photo_pool" in (patch or {}).get("providers", {}):
             raw_submitted_pool = (patch.get("providers") or {}).get("photo_pool") or []
@@ -1381,6 +1407,32 @@ class WardrobeStorage:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_photo(r) for r in rows]
+
+    def count_photos(
+        self,
+        *,
+        outfit_id: str = "",
+        mode: str = "",
+        status: str = "active",
+    ) -> int:
+        sql = "SELECT COUNT(*) FROM photos p WHERE 1=1"
+        params: list[Any] = []
+        st = str(status or "active").strip().lower()
+        if st == "archived":
+            sql += " AND p.status IN ('archived', 'trash')"
+        elif st == "active":
+            sql += " AND p.status = ?"
+            params.append(st)
+        elif st == "trash":
+            sql += " AND p.status = 'trash'"
+        if outfit_id:
+            sql += " AND p.outfit_id = ?"
+            params.append(str(outfit_id))
+        if mode:
+            sql += " AND p.mode = ?"
+            params.append(str(mode))
+        with self._lock:
+            return int(self._conn.execute(sql, params).fetchone()[0])
 
     def photo_counts(self) -> dict[str, int]:
         counts = {"active": 0, "archived": 0}

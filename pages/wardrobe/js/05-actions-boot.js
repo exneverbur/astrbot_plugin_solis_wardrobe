@@ -35,20 +35,55 @@ function pickZipFile(onRead) {
   input.click();
 }
 
-async function refreshPhotos() {
-  const pRes = await apiGet("photos/list", { status: ui.journalTab || "active", limit: "240" });
+async function fetchJournalPage(page = ui.journalPage || 1) {
+  const size = Math.max(1, Number(ui.journalPageSize || 24));
+  const safePage = Math.max(1, Number(page || 1));
+  const jf = ui.journalFilter || {};
+  const query = {
+    status: ui.journalTab || "active",
+    limit: String(size),
+    offset: String((safePage - 1) * size),
+  };
+  if (jf.mode) query.mode = jf.mode;
+  if (jf.outfit_id) query.outfit_id = jf.outfit_id;
+  const pRes = await apiGet("photos/list", query);
   if (pRes && pRes.ok) {
-    ui.photos = pRes.items || [];
+    ui.journalPage = safePage;
+    ui.journalPhotos = pRes.items || [];
+    ui.journalTotal = Number(pRes.total ?? ui.journalPhotos.length);
     if (pRes.counts) ui.photoCounts = pRes.counts;
   }
 }
 
+async function refreshPhotos() {
+  const [recentRes] = await Promise.all([
+    apiGet("photos/list", { status: "active", limit: "80", offset: "0" }),
+    fetchJournalPage(ui.journalPage || 1),
+  ]);
+  if (recentRes && recentRes.ok) {
+    ui.photos = recentRes.items || [];
+    if (recentRes.counts) ui.photoCounts = recentRes.counts;
+  }
+}
+
 async function refreshAllData() {
-  const [boot, gRes, oRes, pRes] = await Promise.all([
+  const jSize = Math.max(1, Number(ui.journalPageSize || 24));
+  const jPage = Math.max(1, Number(ui.journalPage || 1));
+  const jf = ui.journalFilter || {};
+  const jQuery = {
+    status: ui.journalTab || "active",
+    limit: String(jSize),
+    offset: String((jPage - 1) * jSize),
+  };
+  if (jf.mode) jQuery.mode = jf.mode;
+  if (jf.outfit_id) jQuery.outfit_id = jf.outfit_id;
+
+  const [boot, gRes, oRes, pRes, jRes] = await Promise.all([
     apiGet("bootstrap"),
     apiGet("garments/list"),
     apiGet("outfits/list"),
-    apiGet("photos/list", { status: ui.journalTab || "active", limit: "240" }),
+    apiGet("photos/list", { status: "active", limit: "80", offset: "0" }),
+    apiGet("photos/list", jQuery),
   ]);
   if (boot && boot.ok) {
     ui.schema = boot.schema || ui.schema;
@@ -66,6 +101,11 @@ async function refreshAllData() {
   if (pRes && pRes.ok) {
     ui.photos = pRes.items || [];
     if (pRes.counts) ui.photoCounts = pRes.counts;
+  }
+  if (jRes && jRes.ok) {
+    ui.journalPhotos = jRes.items || [];
+    ui.journalTotal = Number(jRes.total ?? ui.journalPhotos.length);
+    if (jRes.counts) ui.photoCounts = jRes.counts;
   }
 
   const validSlotKeys = new Set((ui.schema.slots || []).map((s) => s.key));
@@ -1011,7 +1051,7 @@ function bindGlobalEvents() {
           const thumbs = items
             .map(
               (g) => `<div style="text-align:center;">
-                <img data-media-id="${escapeHtml(g.media_id)}" data-thumb="180" style="width:76px;height:76px;object-fit:contain;border-radius:8px;border:1px solid var(--hairline);background:#f7f7f8;" alt="${escapeHtml(g.name)}" />
+                <img data-media-id="${escapeHtml(g.media_id)}" data-sw-thumb-px="180" style="width:76px;height:76px;object-fit:contain;border-radius:8px;border:1px solid var(--hairline);background:#f7f7f8;" alt="${escapeHtml(g.name)}" />
                 <div style="font-size:11px;margin-top:4px;">${escapeHtml(slotLabel(g.slot))} · ${escapeHtml(g.name)}</div>
               </div>`
             )
@@ -1315,7 +1355,20 @@ function bindGlobalEvents() {
       if ($("batch-dropdown-menu")) $("batch-dropdown-menu").classList.add("hidden");
       const ids = (ui.wardrobeBatch && ui.wardrobeBatch.selectedIds) || [];
       if (!ids.length) return;
-      if (!window.confirm(`确认从衣橱中批量移除已勾选的 ${ids.length} 件单品？此操作不可撤销。`)) return;
+      if (t.dataset.confirmArmed !== "1") {
+        t.dataset.confirmArmed = "1";
+        const origText = t.textContent;
+        t.textContent = `再次点击确认移除已选 ${ids.length} 件`;
+        toast(`请再次点击以确认从衣橱中移除已勾选的 ${ids.length} 件单品（不可撤销）。`, true);
+        window.setTimeout(() => {
+          if (t && t.dataset.confirmArmed === "1") {
+            t.dataset.confirmArmed = "";
+            t.textContent = origText;
+          }
+        }, 6000);
+        return;
+      }
+      t.dataset.confirmArmed = "";
       const res = await apiPost("garments/batch-delete", { ids });
       if (res && res.ok) {
         toast(`已批量移出 ${res.deleted || 0} 件单品。`);
@@ -1555,7 +1608,7 @@ function bindGlobalEvents() {
           const thumbs = items
             .map(
               (g) => `<div style="text-align:center;">
-                <img data-media-id="${escapeHtml(g.media_id)}" data-thumb="180" style="width:76px;height:76px;object-fit:contain;border-radius:8px;border:1px solid var(--hairline);background:#f7f7f8;" alt="${escapeHtml(g.name)}" />
+                <img data-media-id="${escapeHtml(g.media_id)}" data-sw-thumb-px="180" style="width:76px;height:76px;object-fit:contain;border-radius:8px;border:1px solid var(--hairline);background:#f7f7f8;" alt="${escapeHtml(g.name)}" />
                 <div style="font-size:11px;margin-top:4px;">${escapeHtml(slotLabel(g.slot))} · ${escapeHtml(g.name)}</div>
               </div>`
             )
@@ -1846,10 +1899,31 @@ function bindGlobalEvents() {
       }
       return;
     }
+    const pagerBtn = t.closest("[data-pager-kind]");
+    if (pagerBtn && !pagerBtn.disabled) {
+      const kind = pagerBtn.getAttribute("data-pager-kind") || "";
+      const nextPage = Math.max(1, Number(pagerBtn.getAttribute("data-pager-page") || 1));
+      if (kind === "wardrobe") {
+        ui.wardrobePage = nextPage;
+        renderWardrobeView();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (kind === "lookbook-grid") {
+        ui.lookbookGridPage = nextPage;
+        renderLookbookView();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (kind === "journal") {
+        await fetchJournalPage(nextPage);
+        renderJournalView();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      return;
+    }
+
     const jTabBtn = t.closest("[data-journal-tab]");
     if (jTabBtn) {
       ui.journalTab = jTabBtn.getAttribute("data-journal-tab") || "active";
-      await refreshPhotos();
+      ui.journalPage = 1;
+      await fetchJournalPage(1);
       renderJournalView();
       return;
     }
@@ -1895,6 +1969,87 @@ function bindGlobalEvents() {
         toast(`已清空 ${res.deleted_records || 0} 条记录并删除本地文件 ${res.removed_files || 0} 个。`);
         await refreshAllData();
       }
+      return;
+    }
+
+    if (t.id === "btn-rembg-prepare") {
+      const modelName = ($("cfg-rembg-model") && $("cfg-rembg-model").value) || "isnet-anime";
+      const isRedownload = t.dataset.modelReady === "1";
+      const idleLabel = isRedownload ? "重新下载权重" : "确认并下载 AI 权重";
+      if (t.dataset.confirmArmed !== "1") {
+        t.dataset.confirmArmed = "1";
+        t.classList.add("btn-primary");
+        t.textContent = isRedownload ? `再次点击确认重新下载（${modelName}）` : `再次点击确认安装并下载（${modelName}）`;
+        const statusEl = $("rembg-env-status");
+        if (statusEl) {
+          statusEl.textContent = isRedownload
+            ? `请再次点击确认：将重新下载并覆盖本地 ${modelName}.onnx 权重文件。`
+            : `请再次点击确认：若未安装将自动热装轻量 onnxruntime（约 25MB），并下载 ${modelName} 权重（占用约 300~500MB 内存）。`;
+        }
+        window.setTimeout(() => {
+          if (t && t.dataset.confirmArmed === "1") {
+            t.dataset.confirmArmed = "";
+            t.classList.remove("btn-primary");
+            t.textContent = t.dataset.modelReady === "1" ? "重新下载权重" : "确认并下载 AI 权重";
+          }
+        }, 8000);
+        return;
+      }
+      t.dataset.confirmArmed = "";
+      t.classList.remove("btn-primary");
+      t.textContent = isRedownload ? "正在重新下载…" : "正在安装依赖并下载…";
+      t.disabled = true;
+      const statusEl = $("rembg-env-status");
+      if (statusEl) statusEl.textContent = "正在处理模型权重（可在右下角任务球查看实时进度）…";
+      toast(isRedownload ? "正在重新下载本机 AI 抠图权重…" : "已开始自动配置本机 AI 抠图，首次安装可能需要 1~3 分钟…");
+      kickTaskPoll();
+      const rembgProxy = ($("cfg-rembg-proxy") && $("cfg-rembg-proxy").value.trim()) || "";
+      const res = await apiPost("settings/rembg-prepare", {
+        rembg_model: modelName,
+        rembg_proxy: rembgProxy,
+        force_redownload: isRedownload,
+      });
+      await pollTaskStatus(true);
+      t.disabled = false;
+      if (res && res.ok) {
+        if (ui.schema) ui.schema.rembg_status = res;
+        if ($("cfg-cutout-mode")) $("cfg-cutout-mode").value = "rembg";
+        t.dataset.modelReady = "1";
+        t.textContent = "重新下载权重";
+        if (statusEl) statusEl.textContent = `环境已就绪（本地权重已缓存：${res.model_name || modelName}）`;
+        toast("本机 AI 抠图权重已就绪并自动启用。");
+      } else {
+        t.textContent = idleLabel;
+        const msg = (res && res.error) || "初始化失败。";
+        if (statusEl) statusEl.textContent = msg;
+        toast(msg, true);
+      }
+      return;
+    }
+    if (t.id === "btn-test-remote-cutout") {
+      const urlVal = ($("cfg-cutout-remote-url") && $("cfg-cutout-remote-url").value.trim()) || "";
+      if (!urlVal) {
+        toast("请先填写远程抠图接口地址。", true);
+        return;
+      }
+      t.disabled = true;
+      const stEl = $("remote-cutout-test-status");
+      if (stEl) stEl.textContent = "正在发送测试图验证远程抠图接口…";
+      const keyRaw = ($("cfg-cutout-remote-key") && $("cfg-cutout-remote-key").value.trim()) || "__KEEP__";
+      const res = await apiPost("settings/cutout-test", {
+        config: {
+          remote_protocol: ($("cfg-cutout-remote-proto") && $("cfg-cutout-remote-proto").value) || "rembg_http",
+          remote_url: urlVal,
+          remote_api_key: keyRaw,
+          remote_model: ($("cfg-cutout-remote-model") && $("cfg-cutout-remote-model").value.trim()) || "",
+          remote_proxy: ($("cfg-cutout-remote-proxy") && $("cfg-cutout-remote-proxy").value.trim()) || "",
+          remote_timeout: Math.max(5, Math.min(180, Number(($("cfg-cutout-remote-timeout") && $("cfg-cutout-remote-timeout").value) || 45))),
+        },
+      });
+      t.disabled = false;
+      const msg = (res && res.message) || (res && res.ok ? "连通正常" : "连通失败");
+      if (stEl) stEl.textContent = msg;
+      toast(msg, !(res && res.ok));
       return;
     }
 
@@ -2443,6 +2598,23 @@ function bindGlobalEvents() {
             change_outfit: ($("cfg-cmd-wear").value || "形象刷新").trim(),
           },
         },
+        portrait_cutout: {
+          mode: ($("cfg-cutout-mode") && ["rembg", "remote"].includes($("cfg-cutout-mode").value)) ? $("cfg-cutout-mode").value : "chroma",
+          preserve_scene: $("cfg-cutout-preserve-scene") ? $("cfg-cutout-preserve-scene").checked : true,
+          rembg_model: ($("cfg-rembg-model") && $("cfg-rembg-model").value) || "isnet-anime",
+          rembg_proxy: ($("cfg-rembg-proxy") && $("cfg-rembg-proxy").value.trim()) || "",
+          remote_protocol: ($("cfg-cutout-remote-proto") && $("cfg-cutout-remote-proto").value) || "rembg_http",
+          remote_url: ($("cfg-cutout-remote-url") && $("cfg-cutout-remote-url").value.trim()) || "",
+          remote_api_key: ($("cfg-cutout-remote-key") && $("cfg-cutout-remote-key").value.trim()) || "__KEEP__",
+          remote_model: ($("cfg-cutout-remote-model") && $("cfg-cutout-remote-model").value.trim()) || "",
+          remote_proxy: ($("cfg-cutout-remote-proxy") && $("cfg-cutout-remote-proxy").value.trim()) || "",
+          remote_timeout: Math.max(5, Math.min(180, Number(($("cfg-cutout-remote-timeout") && $("cfg-cutout-remote-timeout").value) || 45))),
+        },
+        standalone_reply: {
+          enabled: $("cfg-standalone-reply-enabled") ? $("cfg-standalone-reply-enabled").checked : true,
+          use_llm: $("cfg-standalone-reply-llm") ? $("cfg-standalone-reply-llm").checked : false,
+          provider_id: ($("cfg-standalone-reply-provider") && $("cfg-standalone-reply-provider").value) || "",
+        },
       };
       const res = await apiPost("settings/save", { settings: patch });
       if (res && res.ok) {
@@ -2958,6 +3130,7 @@ function bindGlobalEvents() {
     }
     if (t.id === "wf-q") {
       ui.wardrobeFilter.q = t.value;
+      ui.wardrobePage = 1;
       renderWardrobeView();
       const inp = $("wf-q");
       if (inp) {
@@ -2971,15 +3144,20 @@ function bindGlobalEvents() {
     const t = e.target;
     if (t.id === "wf-slot") {
       ui.wardrobeFilter.slot = t.value;
+      ui.wardrobePage = 1;
       renderWardrobeView();
     } else if (t.id === "wf-scene") {
       ui.wardrobeFilter.scene_type = t.value;
+      ui.wardrobePage = 1;
       renderWardrobeView();
     } else if (t.id === "wf-season") {
       ui.wardrobeFilter.season = t.value;
+      ui.wardrobePage = 1;
       renderWardrobeView();
     } else if (t.id === "jf-mode") {
       ui.journalFilter.mode = t.value;
+      ui.journalPage = 1;
+      await fetchJournalPage(1);
       renderJournalView();
     } else if (t.id === "card-show-author" || t.id === "card-show-model") {
       triggerCardStudioLive(40);
@@ -2991,7 +3169,17 @@ function bindGlobalEvents() {
       await apiPost("settings/save", { settings: { card: { show_author_badge: checked } } });
     } else if (t.id === "jf-outfit") {
       ui.journalFilter.outfit_id = t.value;
+      ui.journalPage = 1;
+      await fetchJournalPage(1);
       renderJournalView();
+    } else if (t.id === "cfg-cutout-mode") {
+      if ($("cfg-cutout-preserve-wrap")) $("cfg-cutout-preserve-wrap").classList.toggle("hidden", t.value === "chroma");
+      if ($("cfg-cutout-rembg-box")) $("cfg-cutout-rembg-box").classList.toggle("hidden", t.value !== "rembg");
+      if ($("cfg-cutout-remote-box")) $("cfg-cutout-remote-box").classList.toggle("hidden", t.value !== "remote");
+    } else if (t.id === "cfg-standalone-reply-enabled") {
+      if ($("cfg-standalone-llm-wrap")) $("cfg-standalone-llm-wrap").classList.toggle("hidden", !t.checked);
+    } else if (t.id === "cfg-standalone-reply-llm") {
+      if ($("cfg-standalone-prov-wrap")) $("cfg-standalone-prov-wrap").classList.toggle("hidden", !t.checked);
     } else if (t.id === "prov-extract-reuse") {
       const block = $("prov-extract-custom");
       if (block) block.classList.toggle("hidden", t.checked);

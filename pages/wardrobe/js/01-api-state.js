@@ -99,11 +99,19 @@ const ui = {
     validityText: "请选择连衣裙，或同时选择上衣与下装以构成完整穿搭。",
   },
 
-  // Filters
+  // Filters & Pagination
   wardrobeFilter: { slot: "", scene_type: "", season: "", color_family: "", q: "" },
+  wardrobePage: 1,
+  wardrobePageSize: 24,
+  lookbookGridPage: 1,
+  lookbookGridPageSize: 18,
   wardrobeBatch: { active: false, selectedIds: [] },
   journalFilter: { mode: "", outfit_id: "" },
   journalTab: "active", // active | archived | trash
+  journalPage: 1,
+  journalPageSize: 24,
+  journalTotal: 0,
+  journalPhotos: [],
   photoCounts: { active: 0, archived: 0, trash: 0 },
 
   // Modal editable drafts
@@ -211,39 +219,160 @@ async function apiPost(path, body = {}) {
   return await getBridge().apiPost(path, payload);
 }
 
+const _mediaQueue = [];
+let _mediaActiveCount = 0;
+const _MEDIA_MAX_CONCURRENCY = 4;
+
+function _enqueueMediaFetch(fn) {
+  return new Promise((resolve, reject) => {
+    _mediaQueue.push({ fn, resolve, reject });
+    _pumpMediaQueue();
+  });
+}
+
+function _pumpMediaQueue() {
+  while (_mediaActiveCount < _MEDIA_MAX_CONCURRENCY && _mediaQueue.length > 0) {
+    const job = _mediaQueue.shift();
+    _mediaActiveCount += 1;
+    Promise.resolve()
+      .then(() => job.fn())
+      .then(job.resolve, job.reject)
+      .finally(() => {
+        _mediaActiveCount = Math.max(0, _mediaActiveCount - 1);
+        _pumpMediaQueue();
+      });
+  }
+}
+
+function _findReusableCachedMedia(mediaId, thumb = 0) {
+  const exactKey = `${mediaId}|${thumb}`;
+  if (ui.mediaCache.has(exactKey)) return ui.mediaCache.get(exactKey);
+  if (thumb > 0) {
+    // Reuse original or any larger cached thumbnail for the same mediaId to avoid redundant network calls
+    const origKey = `${mediaId}|0`;
+    if (ui.mediaCache.has(origKey)) return ui.mediaCache.get(origKey);
+    const prefix = `${mediaId}|`;
+    for (const [k, v] of ui.mediaCache.entries()) {
+      if (k.startsWith(prefix)) {
+        const px = Number(k.slice(prefix.length) || 0);
+        if (px === 0 || px >= thumb) return v;
+      }
+    }
+  }
+  return "";
+}
+
 async function loadMediaDataUrl(mediaId, thumb = 0) {
   if (!mediaId) return "";
-  const key = `${mediaId}|${thumb}`;
-  if (ui.mediaCache.has(key)) return ui.mediaCache.get(key);
+  const wantThumb = Math.max(0, Number(thumb || 0));
+  const reusable = _findReusableCachedMedia(mediaId, wantThumb);
+  if (reusable) return reusable;
+  const key = `${mediaId}|${wantThumb}`;
   if (ui.pendingMedia.has(key)) return await ui.pendingMedia.get(key);
-  const promise = apiGet("media/file", { id: mediaId, thumb: String(thumb || 0) })
-    .then((res) => {
-      if (res && res.ok && res.data_url) {
-        ui.mediaCache.set(key, res.data_url);
-        return res.data_url;
+
+  const fetchWithRetry = async () => {
+    const delays = [0, 450, 1200];
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (delays[attempt] > 0) {
+        await new Promise((r) => window.setTimeout(r, delays[attempt]));
       }
-      return "";
-    })
-    .catch(() => "")
-    .finally(() => {
-      ui.pendingMedia.delete(key);
-    });
+      try {
+        const res = await _enqueueMediaFetch(() =>
+          apiGet("media/file", { id: mediaId, thumb: String(wantThumb) })
+        );
+        if (res && res.ok && typeof res.data_url === "string" && res.data_url.startsWith("data:image/")) {
+          ui.mediaCache.set(key, res.data_url);
+          return res.data_url;
+        }
+      } catch (_err) {
+        /* retry on transient network/proxy error */
+      }
+    }
+    return "";
+  };
+
+  const promise = fetchWithRetry().finally(() => {
+    ui.pendingMedia.delete(key);
+  });
   ui.pendingMedia.set(key, promise);
   return await promise;
 }
 
+let _lazyImgObserver = null;
+
+function _hydrateMediaImg(img) {
+  if (!img || !img.isConnected) return;
+  const mid = img.getAttribute("data-media-id");
+  if (!mid) return;
+  if (img.dataset.swLoadedMid === mid && img.src && img.src.startsWith("data:image/")) return;
+  const rawThumb = img.getAttribute("data-sw-thumb-px") ?? img.getAttribute("data-thumb") ?? "0";
+  const thumb = Math.max(0, Number(rawThumb || 0));
+  loadMediaDataUrl(mid, thumb).then((url) => {
+    if (!url || !img.isConnected || img.getAttribute("data-media-id") !== mid) return;
+    img.dataset.swLoadedMid = mid;
+    img.removeAttribute("data-thumb");
+    if (thumb > 0 && !img.dataset.swFallbackBound) {
+      img.dataset.swFallbackBound = "1";
+      img.addEventListener(
+        "error",
+        () => {
+          if (!img.isConnected || img.getAttribute("data-media-id") !== mid) return;
+          loadMediaDataUrl(mid, 0).then((origUrl) => {
+            if (origUrl && img.isConnected && img.getAttribute("data-media-id") === mid) {
+              img.src = origUrl;
+            }
+          });
+        },
+        { once: true }
+      );
+    }
+    img.src = url;
+  });
+}
+
 function bindLazyImages(root = document) {
   const imgs = root.querySelectorAll("img[data-media-id]");
+  if (!imgs.length) return;
+  if (typeof window.IntersectionObserver === "function" && !_lazyImgObserver) {
+    _lazyImgObserver = new window.IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            const target = entry.target;
+            _lazyImgObserver.unobserve(target);
+            _hydrateMediaImg(target);
+          }
+        });
+      },
+      { rootMargin: "260px 140px", threshold: 0.01 }
+    );
+  }
   imgs.forEach((img) => {
     const mid = img.getAttribute("data-media-id");
-    const thumb = Number(img.getAttribute("data-thumb") || 0);
     if (!mid) return;
-    loadMediaDataUrl(mid, thumb).then((url) => {
-      if (url && img.getAttribute("data-media-id") === mid) {
-        img.src = url;
-      }
-    });
+    const rawThumb = img.getAttribute("data-sw-thumb-px") ?? img.getAttribute("data-thumb") ?? "0";
+    const thumb = Math.max(0, Number(rawThumb || 0));
+    // Immediately apply if already in memory cache or IntersectionObserver is unavailable
+    if (_findReusableCachedMedia(mid, thumb) || !_lazyImgObserver) {
+      _hydrateMediaImg(img);
+    } else {
+      _lazyImgObserver.observe(img);
+    }
   });
+}
+
+function renderPagerBar(kind, page, pageSize, total) {
+  const totalCount = Math.max(0, Number(total || 0));
+  const size = Math.max(1, Number(pageSize || 24));
+  const totalPages = Math.max(1, Math.ceil(totalCount / size));
+  if (totalPages <= 1) return "";
+  const cur = Math.max(1, Math.min(totalPages, Number(page || 1)));
+  return `
+    <div class="editorial-pager" role="navigation" aria-label="分页导航">
+      <button class="btn btn-sm" type="button" data-pager-kind="${escapeHtml(kind)}" data-pager-page="${cur - 1}" ${cur <= 1 ? "disabled" : ""}>上一页</button>
+      <span class="editorial-pager-info tabular">第 ${cur} / ${totalPages} 页 · 共 ${totalCount} 项</span>
+      <button class="btn btn-sm" type="button" data-pager-kind="${escapeHtml(kind)}" data-pager-page="${cur + 1}" ${cur >= totalPages ? "disabled" : ""}>下一页</button>
+    </div>`;
 }
 
 function slotLabel(slotKey) {
@@ -280,44 +409,21 @@ function shouldShowAuthorBadge() {
   return (((ui.settings || {}).card || {}).show_author_badge) !== false;
 }
 
-function preloadLookbookNeighbors(outfits, currentIdx, isFirstVisit) {
+function preloadLookbookNeighbors(outfits, currentIdx) {
   const list = Array.isArray(outfits) ? outfits : [];
-  if (!list.length) return;
+  if (list.length <= 1) return;
   const run = () => {
-    const queue = [];
-    const cur = list[currentIdx];
-    const next = list.length > 1 ? list[(currentIdx + 1) % list.length] : null;
-    const prev = list.length > 2 ? list[(currentIdx - 1 + list.length) % list.length] : null;
-    for (const item of [next, prev]) {
-      if (!item) continue;
-      if (item.tryon_media_id) queue.push([item.tryon_media_id, 0]);
-      if (item.collage_media_id) queue.push([item.collage_media_id, 520]);
+    const next = list[(currentIdx + 1) % list.length];
+    if (!next) return;
+    const mid = next.tryon_media_id || next.collage_media_id;
+    if (mid) {
+      loadMediaDataUrl(mid, 0).catch(() => {});
     }
-    if (cur) {
-      const photos = (ui.photos || []).filter((ph) => ph.outfit_id === cur.id).slice(0, 4);
-      for (const ph of photos) {
-        if (ph.media_id) queue.push([ph.media_id, 260]);
-      }
-    }
-    if (isFirstVisit) {
-      for (const g of (ui.garments || []).slice(0, 8)) {
-        if (g.media_id) queue.push([g.media_id, 480]);
-      }
-    }
-    queue.slice(0, 14).forEach(([mid, px], i) => {
-      window.setTimeout(() => {
-        try {
-          loadMediaDataUrl(mid, px).catch(() => {});
-        } catch (_e) {
-          /* ignore */
-        }
-      }, i * 55);
-    });
   };
   if (typeof window.requestIdleCallback === "function") {
-    window.requestIdleCallback(run, { timeout: 600 });
+    window.requestIdleCallback(run, { timeout: 1200 });
   } else {
-    window.setTimeout(run, 80);
+    window.setTimeout(run, 300);
   }
 }
 

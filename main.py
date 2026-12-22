@@ -179,6 +179,134 @@ class SolisWardrobePlugin(Star):
             response = await text_chat(prompt=prompt)
         return str(getattr(response, "completion_text", "") or "").strip()
 
+    async def _read_astrbot_persona_prompt(self, event: AstrMessageEvent) -> str:
+        """Read the active AstrBot persona system prompt for this session (or default config persona)."""
+        umo = self._session_id(event)
+        pm = getattr(self.context, "persona_manager", None)
+        if pm is None:
+            return ""
+        # 1. Try conversation-level persona override first
+        try:
+            cm = getattr(self.context, "conversation_manager", None)
+            if cm is not None and callable(getattr(cm, "get_curr_conversation_id", None)):
+                cid = await cm.get_curr_conversation_id(umo)
+                if cid and callable(getattr(cm, "get_conversation", None)):
+                    conv = await cm.get_conversation(umo, cid)
+                    pid = str(getattr(conv, "persona_id", "") or "").strip() if conv else ""
+                    if pid and pid != "[%NONE]":
+                        if callable(getattr(pm, "get_persona_v3_by_id", None)):
+                            p = pm.get_persona_v3_by_id(pid)
+                            text = str((p.get("prompt") if isinstance(p, dict) else getattr(p, "prompt", "")) or "").strip() if p else ""
+                            if text:
+                                return text
+        except Exception:
+            pass
+        # 2. Fall back to AstrBot config default persona for this umo
+        try:
+            getter = getattr(pm, "get_default_persona_v3", None)
+            if callable(getter):
+                p = await getter(umo)
+                text = str((p.get("prompt") if isinstance(p, dict) else getattr(p, "prompt", "")) or "").strip() if p else ""
+                if text:
+                    return text
+        except Exception:
+            pass
+        # 3. Legacy fallback
+        try:
+            p = getattr(pm, "selected_default_persona", None)
+            if p:
+                return str((p.get("prompt") if isinstance(p, dict) else getattr(p, "prompt", "")) or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    async def _generate_standalone_llm_reply(
+        self,
+        event: AstrMessageEvent,
+        *,
+        action_desc: str,
+        fallback_note: str,
+        image_path: str = "",
+    ) -> str:
+        """Generate a natural in-character reply using AstrBot's configured LLM & persona when standalone."""
+        umo = self._session_id(event)
+        sr_cfg = self.storage.get_settings().get("standalone_reply") or {}
+        pref_pid = str(sr_cfg.get("provider_id") or "").strip()
+
+        provider = None
+        if pref_pid and callable(getattr(self.context, "get_provider_by_id", None)):
+            provider = self.context.get_provider_by_id(pref_pid)
+        if provider is None:
+            async_getter = getattr(self.context, "get_using_provider_async", None)
+            if callable(async_getter):
+                try:
+                    provider = await async_getter(umo)
+                except Exception:
+                    provider = None
+        if provider is None and callable(getattr(self.context, "get_using_provider", None)):
+            try:
+                provider = self.context.get_using_provider(umo)
+            except Exception:
+                provider = None
+        if provider is None:
+            return fallback_note
+
+        text_chat = getattr(provider, "text_chat", None)
+        if not callable(text_chat):
+            return fallback_note
+
+        persona_prompt = await self._read_astrbot_persona_prompt(event)
+        user_msg = str(getattr(event, "message_str", "") or "").strip()
+        prompt = (
+            f"对方刚才对你发了指令/消息：{user_msg or action_desc}\n"
+            f"系统已替你完成以下动作：{action_desc}\n"
+            "请完全代入你的人设与日常说话口吻，自然简短地回应对方一句（1~2 句即可，像随手发照片或刚换好衣服时说的话，不要机械播报系统状态）。"
+        )
+        kwargs: dict[str, Any] = {"prompt": prompt}
+        if persona_prompt:
+            kwargs["system_prompt"] = persona_prompt
+        try:
+            if image_path:
+                try:
+                    resp = await text_chat(**kwargs, image_urls=[image_path])
+                except Exception:
+                    resp = await text_chat(**kwargs)
+            else:
+                resp = await text_chat(**kwargs)
+            reply = str(getattr(resp, "completion_text", "") or "").strip()
+            return reply or fallback_note
+        except Exception as exc:
+            self.logger.warning(f"[{PLUGIN_NAME}] 独立模式自然语言回复生成失败，回退默认提示：{exc}")
+            return fallback_note
+
+    async def _format_command_result(
+        self,
+        event: AstrMessageEvent,
+        *,
+        fpath: str = "",
+        note: str = "",
+        action_desc: str = "",
+    ):
+        """Format command reply honoring standalone_reply settings when SOLIS is not linked."""
+        if not self.solis_bridge.is_linked:
+            sr_cfg = self.storage.get_settings().get("standalone_reply") or {}
+            reply_enabled = bool(sr_cfg.get("enabled", True))
+            use_llm = bool(sr_cfg.get("use_llm", False))
+            if not reply_enabled:
+                if fpath:
+                    return event.chain_result([MsgImage.fromFileSystem(fpath)])
+                return None
+            if use_llm:
+                note = await self._generate_standalone_llm_reply(
+                    event,
+                    action_desc=action_desc or note,
+                    fallback_note=note,
+                    image_path=fpath,
+                )
+        if fpath:
+            return event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+        return event.plain_result(note)
+
     async def _standalone_daily_loop(self) -> None:
         """Auto-refresh daily outfit ONLY when trigger_mode=='scheduled' and SOLIS is not linked."""
         while True:
@@ -306,7 +434,9 @@ class SolisWardrobePlugin(Star):
         try:
             ok, fpath, note = await self._exec_photo(event, mode="selfie", intent=intent)
             if ok:
-                yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"拍了一张自拍并发送给对方。{note}")
+                if res is not None:
+                    yield res
             else:
                 yield event.plain_result(note)
         except Exception as exc:
@@ -320,7 +450,9 @@ class SolisWardrobePlugin(Star):
         try:
             ok, fpath, note = await self._exec_photo(event, mode="leg_photo", intent=intent)
             if ok:
-                yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"拍了一张鞋袜腿部视角照片并发送给对方。{note}")
+                if res is not None:
+                    yield res
             else:
                 yield event.plain_result(note)
         except Exception as exc:
@@ -334,7 +466,9 @@ class SolisWardrobePlugin(Star):
         try:
             ok, fpath, note = await self._exec_photo(event, mode="take_photo", intent=intent)
             if ok:
-                yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"拍了一张全身穿搭照并发送给对方。{note}")
+                if res is not None:
+                    yield res
             else:
                 yield event.plain_result(note)
         except Exception as exc:
@@ -350,7 +484,9 @@ class SolisWardrobePlugin(Star):
                 event, mode="photo_with_target", intent=intent, require_target_img=False
             )
             if ok:
-                yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"拍了一张合影并发送给对方。{note}")
+                if res is not None:
+                    yield res
             else:
                 yield event.plain_result(note)
         except Exception as exc:
@@ -375,12 +511,19 @@ class SolisWardrobePlugin(Star):
             if await _extract_target_image_bytes(event):
                 ok, fpath, note = await self._exec_try_image(event, target)
                 if ok and fpath:
-                    yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                    res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"按对方发来的参考图试穿并拍了照片。{note}")
+                    if res is not None:
+                        yield res
                 else:
                     yield event.plain_result(note)
                 return
-            _, note = await self._exec_wear(event, target)
-            yield event.plain_result(note)
+            ok, note = await self._exec_wear(event, target)
+            if ok:
+                res = await self._format_command_result(event, note=note, action_desc=note)
+                if res is not None:
+                    yield res
+            else:
+                yield event.plain_result(note)
         except Exception as exc:
             yield event.plain_result(f"更换穿搭未成功：{exc}")
 
@@ -392,7 +535,9 @@ class SolisWardrobePlugin(Star):
         try:
             ok, fpath, note = await self._exec_try_image(event, intent)
             if ok and fpath:
-                yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"按对方发来的图片换上并拍了试穿照。{note}")
+                if res is not None:
+                    yield res
             else:
                 yield event.plain_result(note)
         except Exception as exc:
@@ -435,7 +580,9 @@ class SolisWardrobePlugin(Star):
                 try:
                     ok, fpath, note = await self._exec_photo(event, mode=preset_key, intent=body)
                     if ok:
-                        yield event.chain_result([MsgImage.fromFileSystem(fpath), Plain(note)])
+                        res = await self._format_command_result(event, fpath=fpath, note=note, action_desc=f"完成了「{label or preset_key}」拍摄并发送给对方。{note}")
+                        if res is not None:
+                            yield res
                     else:
                         yield event.plain_result(note)
                 except Exception as exc:

@@ -24,7 +24,11 @@ from .collage import (
     compute_collage_fingerprint,
     crop_portrait_detail_zones,
     extract_dominant_color_family,
+    get_rembg_status,
     keyout_portrait_background_rgba,
+    keyout_portrait_remote_async,
+    keyout_portrait_with_rembg,
+    merge_ai_person_mask_with_chroma,
     render_outfit_collage_bytes,
     render_portrait_sheet_template_bytes,
     slice_knolling_grid_bytes,
@@ -1690,7 +1694,7 @@ class WardrobeService:
             + user_pref_line
             + avoid_line
             + "【核心要求】\n"
-            "1. 打造游戏精二立绘 / 高定时装插画水准的华丽多层次局部群景！必须包含三层要素：①有建筑/空间纵深感的主体结构（如雕花石护栏与临水台阶、欧式拱窗与垂坠丝绒帘、法式露台遮阳篷与藤椅圆桌、海岸木栈道与浪花切面、拉丝金属画框与长虹玻璃屏风、东方竹影青石檐角等）；②2~3件呼应服装主题的精致细节道具；③前景氛围动态元素（斜织雨丝、水面涟漪倒影、百叶窗光斑、逆光发丝金边、微光水雾或飘落光尘）。\n"
+            "1. 打造收藏级角色全身立绘 / 高定时装插画水准的华丽多层次局部群景！必须包含三层要素：①有建筑/空间纵深感的主体结构（如雕花石护栏与临水台阶、欧式拱窗与垂坠丝绒帘、法式露台遮阳篷与藤椅圆桌、海岸木栈道与浪花切面、拉丝金属画框与长虹玻璃屏风、东方竹影青石檐角等）；②2~3件呼应服装主题的精致细节道具；③前景氛围动态元素（斜织雨丝、水面涟漪倒影、百叶窗光斑、逆光发丝金边、微光水雾或飘落光尘）。\n"
             "2. 严禁只画孤零零一根光秃秃的灯柱/单一道具配空地板的寒酸构图，也严禁套用千篇一律的悬浮底座+书架+撒花瓣。\n"
             "3. 整组群景需自然收束在画面中央（不铺满画布四周，方便透明抠像），姿态与场景自然互动并完整展示全身服装与鞋袜。\n"
             "仅输出合法 JSON，字段画面感饱满具体（中文，scene 60~100字，pose/lighting 各30~50字）：\n"
@@ -1774,6 +1778,7 @@ class WardrobeService:
                     or "浅暖灰" in configured_prompt
                     or "学院书架与樱花瓣" in configured_prompt
                     or "微景浮岛" in configured_prompt
+                    or "精二" in configured_prompt
                 )
                 else configured_prompt
             )
@@ -1844,8 +1849,47 @@ class WardrobeService:
             )
             if not res.ok:
                 raise RuntimeError(res.error or "试穿照生成失败。")
-            self._update_task(tid, progress=68, stage="智能透明幕布抠像与边缘去溢色")
-            cutout_bytes = await asyncio.to_thread(keyout_portrait_background_rgba, res.image_bytes)
+            cutout_cfg = settings.get("portrait_cutout") or {}
+            cut_mode = str(cutout_cfg.get("mode") or "chroma").strip().lower()
+            preserve_scene = bool(cutout_cfg.get("preserve_scene", True))
+            rembg_model = str(cutout_cfg.get("rembg_model") or "isnet-anime").strip() or "isnet-anime"
+            cutout_bytes = None
+            used_ai_cutout = False
+            if cut_mode == "remote" and str(cutout_cfg.get("remote_url") or "").strip():
+                self._update_task(tid, progress=68, stage="调用远程 AI 抠图服务处理中")
+                try:
+                    cutout_bytes = await keyout_portrait_remote_async(
+                        res.image_bytes,
+                        protocol=str(cutout_cfg.get("remote_protocol") or "rembg_http"),
+                        url=str(cutout_cfg.get("remote_url") or ""),
+                        api_key=str(cutout_cfg.get("remote_api_key") or ""),
+                        model_name=str(cutout_cfg.get("remote_model") or ""),
+                        timeout_seconds=int(cutout_cfg.get("remote_timeout") or 45),
+                        proxy=str(cutout_cfg.get("remote_proxy") or ""),
+                    )
+                    used_ai_cutout = True
+                except Exception:
+                    cutout_bytes = None
+            elif cut_mode == "rembg" and get_rembg_status(rembg_model).get("installed"):
+                self._update_task(tid, progress=68, stage=f"本机 AI 模型（{rembg_model}）抠图中")
+                try:
+                    cutout_bytes = await asyncio.to_thread(
+                        keyout_portrait_with_rembg, res.image_bytes, model_name=rembg_model
+                    )
+                    used_ai_cutout = True
+                except Exception:
+                    cutout_bytes = None
+            if used_ai_cutout and cutout_bytes is not None and preserve_scene:
+                self._update_task(tid, progress=74, stage="融合 AI 人物保护与主题置景蒙版")
+                try:
+                    cutout_bytes = await asyncio.to_thread(
+                        merge_ai_person_mask_with_chroma, res.image_bytes, cutout_bytes
+                    )
+                except Exception:
+                    pass
+            if cutout_bytes is None:
+                self._update_task(tid, progress=68, stage="自适应幕布抠图与边缘处理")
+                cutout_bytes = await asyncio.to_thread(keyout_portrait_background_rgba, res.image_bytes)
             full_mid = self.media.save_bytes("tryon", cutout_bytes)
             self._update_task(tid, progress=82, stage="识别局部视窗与提炼画报主题文案")
             boxes, poster_meta = await self._analyze_portrait_cut_and_poster(full_mid, outfit)

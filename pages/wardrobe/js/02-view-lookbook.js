@@ -98,17 +98,23 @@ function renderLookbookView() {
   }
 
   if (viewMode === "grid") {
-    const cardsHtml = outfits
+    const gSize = Math.max(1, Number(ui.lookbookGridPageSize || 18));
+    const gPages = Math.max(1, Math.ceil(outfits.length / gSize));
+    ui.lookbookGridPage = Math.max(1, Math.min(gPages, Number(ui.lookbookGridPage || 1)));
+    const pageStart = (ui.lookbookGridPage - 1) * gSize;
+    const pageOutfits = outfits.slice(pageStart, pageStart + gSize);
+    const cardsHtml = pageOutfits
       .map((o, idx) => {
+        const globalIdx = pageStart + idx;
         const coverId = o.tryon_media_id || o.collage_media_id;
         const isCurrent = o.id === activeId;
-        const indexStr = String(idx + 1).padStart(2, "0");
+        const indexStr = String(globalIdx + 1).padStart(2, "0");
         return `
           <article class="lookbook-card" style="--stagger-i:${idx % 10};">
             <div class="card-media-box" data-open-look="${escapeHtml(o.id)}" style="cursor:pointer;">
               <span class="corner-badge">LOOK ${indexStr}</span>
               ${isCurrent ? `<span class="corner-badge-right" style="color:var(--accent-forest);font-weight:600;">今日穿着</span>` : ""}
-              <img data-media-id="${escapeHtml(coverId)}" data-thumb="640" alt="${escapeHtml(o.name)}" />
+              <img data-media-id="${escapeHtml(coverId)}" data-sw-thumb-px="640" alt="${escapeHtml(o.name)}" />
             </div>
             <div class="card-body">
               <h3 class="card-title">${escapeHtml(o.name)}</h3>
@@ -128,7 +134,7 @@ function renderLookbookView() {
       })
       .join("");
 
-    host.innerHTML = `${headerHtml}<div class="lookbook-grid">${cardsHtml}</div>`;
+    host.innerHTML = `${headerHtml}<div class="lookbook-grid">${cardsHtml}</div>${renderPagerBar("lookbook-grid", ui.lookbookGridPage, gSize, outfits.length)}`;
     bindLazyImages(host);
     return;
   }
@@ -183,7 +189,7 @@ function renderLookbookView() {
                  const label = extraMeta.theme_zh || ph.intent || `第 ${lookPortraits.length - pi} 版`;
                  return `<button class="portrait-history-card ${isCurrent ? "is-current" : ""}" data-select-outfit-portrait="${escapeHtml(ph.id)}" data-outfit-id="${escapeHtml(look.id)}" type="button" title="${escapeHtml(label)} · ${escapeHtml(formatTime(ph.created_at))}">
                    <div class="portrait-history-thumb">
-                     <img data-media-id="${escapeHtml(ph.media_id)}" data-thumb="260" alt="${escapeHtml(label)}" />
+                     <img data-media-id="${escapeHtml(ph.media_id)}" data-sw-thumb-px="260" alt="${escapeHtml(label)}" />
                      ${isCurrent ? `<span class="portrait-history-badge">当前</span>` : ""}
                    </div>
                    <div class="portrait-history-meta">
@@ -256,7 +262,7 @@ function renderLookbookView() {
 
       <!-- L3: Monochrome Face Vignette / Ghost Layer -->
       <div class="poster-face-vignette ${detailMap.face ? "is-inset" : "is-ghost"}" aria-hidden="true">
-        <img data-media-id="${escapeHtml(faceMediaId)}" data-thumb="520" alt="" />
+        <img data-media-id="${escapeHtml(faceMediaId)}" data-sw-thumb-px="520" alt="" />
         <div class="poster-face-meta">NO.${numStr} · PORTRAIT STUDY</div>
       </div>
 
@@ -265,7 +271,7 @@ function renderLookbookView() {
         <div class="portrait-intro-wrap">
           <div class="portrait-cine-sweep">
             <div class="portrait-camera-rig">
-              <img class="hero-main-img portrait-main-img" data-media-id="${escapeHtml(look.tryon_media_id)}" data-thumb="0" alt="${escapeHtml(look.name)}" />
+              <img class="hero-main-img portrait-main-img" data-media-id="${escapeHtml(look.tryon_media_id)}" data-sw-thumb-px="0" alt="${escapeHtml(look.name)}" />
             </div>
           </div>
         </div>
@@ -308,7 +314,7 @@ function renderLookbookView() {
             return `
           <button class="detail-loupe-card ${focusZone === sp.zone ? "active" : ""}" style="--loupe-i:${spIdx};" data-hero-focus="${sp.zone}" type="button" title="切换主视觉聚焦：${sp.cn}">
             <div class="${boxCls}">
-              <img data-media-id="${escapeHtml(imgMid)}" data-thumb="640" alt="${sp.cn}" />
+              <img data-media-id="${escapeHtml(imgMid)}" data-sw-thumb-px="640" alt="${sp.cn}" />
             </div>
             <div class="loupe-caption">
               <span>${sp.cn}</span>
@@ -324,7 +330,7 @@ function renderLookbookView() {
           : ""
       }
     `
-    : `<img class="hero-main-img" data-media-id="${escapeHtml(look.collage_media_id)}" data-thumb="0" alt="${escapeHtml(look.name)}" style="cursor:pointer;position:relative;z-index:2;" data-open-look="${escapeHtml(look.id)}" />`;
+    : `<img class="hero-main-img" data-media-id="${escapeHtml(look.collage_media_id)}" data-sw-thumb-px="0" alt="${escapeHtml(look.name)}" style="cursor:pointer;position:relative;z-index:2;" data-open-look="${escapeHtml(look.id)}" />`;
 
   const forceFull = Boolean(ui.forceFullLookbookIntro);
   if (forceFull) {
@@ -363,7 +369,7 @@ function renderLookbookView() {
              .map((item, i) => {
                const thumbId = item.tryon_media_id || item.collage_media_id;
                return `<button class="filmstrip-item ${i === safeIdx ? "active" : ""}" data-hero-pick="${i}" type="button" title="${escapeHtml(item.name)}">
-                 <img data-media-id="${escapeHtml(thumbId)}" data-thumb="180" alt="${escapeHtml(item.name)}" />
+                 <img data-media-id="${escapeHtml(thumbId)}" data-sw-thumb-px="180" alt="${escapeHtml(item.name)}" />
                </button>`;
              })
              .join("")}
@@ -373,7 +379,7 @@ function renderLookbookView() {
   const pieceChipsHtml = (look.items || [])
     .map(
       (it) => `<span class="hero-piece-mini">
-        <img data-media-id="${escapeHtml(it.garment.media_id)}" data-thumb="120" alt="${escapeHtml(it.garment.name)}" />
+        <img data-media-id="${escapeHtml(it.garment.media_id)}" data-sw-thumb-px="120" alt="${escapeHtml(it.garment.name)}" />
         <span>${escapeHtml(it.garment.name)}</span>
       </span>`
     )
@@ -385,7 +391,7 @@ function renderLookbookView() {
     ? deckPreview
         .map(
           (ph, di) => `<div class="deck-thumb-card" style="--di:${di};--dn:${deckPreview.length};">
-            <img data-media-id="${escapeHtml(ph.media_id)}" data-thumb="260" alt="${escapeHtml(ph.intent || "历史实拍")}" />
+            <img data-media-id="${escapeHtml(ph.media_id)}" data-sw-thumb-px="260" alt="${escapeHtml(ph.intent || "历史实拍")}" />
           </div>`
         )
         .join("")
@@ -632,13 +638,13 @@ function renderPhotoDeckOverlay() {
     overlay.dataset.deckSig = deckSig;
     const slidesHtml = deck.items
       .map((item, si) => `<div class="deck-slide-card is-hidden-slide" data-slide-idx="${si}" data-deck-jump="${si}" title="${escapeHtml(item.intent || photoModeLabel(item.mode))}">
-        <img data-media-id="${escapeHtml(item.media_id)}" data-thumb="720" alt="${escapeHtml(item.intent || "实拍卡片")}" />
+        <img data-media-id="${escapeHtml(item.media_id)}" data-sw-thumb-px="720" alt="${escapeHtml(item.intent || "实拍卡片")}" />
       </div>`)
       .join("");
     const dotsHtml = deck.items
       .map(
         (item, i) => `<button class="deck-dot-thumb ${i === idx ? "active" : ""}" data-deck-jump="${i}" type="button" title="${escapeHtml(formatTime(item.created_at))}">
-          <img data-media-id="${escapeHtml(item.media_id)}" data-thumb="120" alt="" />
+          <img data-media-id="${escapeHtml(item.media_id)}" data-sw-thumb-px="120" alt="" />
         </button>`
       )
       .join("");

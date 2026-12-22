@@ -521,6 +521,447 @@ def _edge_connected_bg_mask(cand_bool: np.ndarray) -> np.ndarray:
     return filled[1:-1, 1:-1, 1] == 128
 
 
+def _filter_small_connected_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
+    """Drop isolated tiny connected regions (e.g. anime pupils, gems, earrings) from interior hole masks."""
+    if min_pixels <= 1 or not np.any(mask):
+        return mask
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(ys) < min_pixels:
+        return np.zeros_like(mask, dtype=bool)
+    visited = np.zeros((h, w), dtype=bool)
+    kept = np.zeros((h, w), dtype=bool)
+    for start_y, start_x in zip(ys.tolist(), xs.tolist()):
+        if visited[start_y, start_x]:
+            continue
+        stack = [(start_y, start_x)]
+        visited[start_y, start_x] = True
+        comp: list[tuple[int, int]] = []
+        while stack:
+            cy, cx = stack.pop()
+            comp.append((cy, cx))
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and mask[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        if len(comp) >= min_pixels:
+            for cy, cx in comp:
+                kept[cy, cx] = True
+    return kept
+
+
+_ORT_SESSION_CACHE: dict[str, Any] = {}
+
+
+def get_rembg_status(model_name: str = "isnet-anime") -> dict[str, Any]:
+    """Check whether lightweight ``onnxruntime`` and the selected ONNX weights are ready (never downloads)."""
+    import importlib.util
+    import os
+
+    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
+    installed = importlib.util.find_spec("onnxruntime") is not None
+    u2net_home = Path(os.environ.get("U2NET_HOME") or (Path.home() / ".u2net"))
+    model_path = u2net_home / f"{clean_model}.onnx"
+    model_ready = bool(installed and model_path.is_file() and model_path.stat().st_size > 1024 * 1024)
+    return {
+        "installed": installed,
+        "model_name": clean_model,
+        "model_ready": model_ready,
+        "model_path": str(model_path),
+    }
+
+
+def _get_ort_session(model_name: str) -> Any:
+    """Load and cache an ``onnxruntime.InferenceSession`` for the selected ONNX cutout model."""
+    import onnxruntime as ort  # type: ignore
+
+    status = get_rembg_status(model_name)
+    model_path = Path(status["model_path"])
+    if not (model_path.is_file() and model_path.stat().st_size > 1024 * 1024):
+        raise FileNotFoundError(f"未找到本地 ONNX 模型权重：{model_path}")
+    cache_key = f"{status['model_name']}:{model_path}"
+    sess = _ORT_SESSION_CACHE.get(cache_key)
+    if sess is not None:
+        return sess
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    _ORT_SESSION_CACHE[cache_key] = sess
+    return sess
+
+
+_REMBG_MODEL_URLS: dict[str, str] = {
+    "isnet-anime": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx",
+    "u2net": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
+    "u2netp": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+}
+
+_GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://mirror.ghproxy.com/",
+)
+
+
+def _download_rembg_weights_atomic(
+    model_name: str,
+    model_path: Path,
+    *,
+    proxy: str = "",
+    progress_cb: Any = None,
+) -> None:
+    """Stream-download ONNX weights with proxy / domestic GitHub mirror fallback and atomic rename."""
+    import os
+    import urllib.request
+    import uuid
+
+    base_url = _REMBG_MODEL_URLS.get(model_name)
+    if not base_url:
+        return
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    proxy_clean = str(proxy or "").strip()
+
+    # If user explicitly supplied a proxy, try direct via proxy first; otherwise try direct + mirrors
+    candidates: list[tuple[str, str, str]] = []
+    if proxy_clean:
+        candidates.append(("代理直连 GitHub", base_url, proxy_clean))
+    candidates.append(("直连 GitHub", base_url, ""))
+    for prefix in _GITHUB_MIRROR_PREFIXES:
+        candidates.append((f"国内镜像 ({prefix.split('/')[2]})", f"{prefix}{base_url}", ""))
+
+    errors: list[str] = []
+    for label, url, use_proxy in candidates:
+        tmp_path = model_path.parent / f".{model_name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            if callable(progress_cb):
+                progress_cb(55, f"尝试通过 {label} 下载 {model_name}.onnx")
+            handlers: list[Any] = []
+            if use_proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": use_proxy, "https": use_proxy}))
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(url, headers={"User-Agent": "SOLIS-Wardrobe/1.1"})
+            with opener.open(req, timeout=45) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                last_pct = 55
+                with tmp_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0 and callable(progress_cb):
+                            pct = min(92, 55 + int((downloaded / total) * 37))
+                            if pct > last_pct:
+                                last_pct = pct
+                                mb_done = downloaded / (1024 * 1024)
+                                mb_tot = total / (1024 * 1024)
+                                progress_cb(pct, f"正在下载 {model_name}.onnx（{mb_done:.1f} / {mb_tot:.1f} MB）")
+            if downloaded < 1024 * 1024:
+                raise RuntimeError(f"下载文件体积异常（仅 {downloaded} 字节）")
+            os.replace(tmp_path, model_path)
+            return
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise RuntimeError("所有下载线路均失败（" + "；".join(errors[:3]) + "）")
+
+
+def prepare_rembg_model(
+    model_name: str = "isnet-anime",
+    *,
+    proxy: str = "",
+    force_redownload: bool = False,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """Explicitly install optional ``rembg``/``onnxruntime`` (if missing) and download ONNX weights ONLY after user confirmation."""
+    import importlib
+    import shutil
+    import subprocess
+    import sys
+
+    def _report(pct: int, stage: str) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(pct, stage)
+            except Exception:
+                pass
+
+    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
+    proxy_clean = str(proxy or "").strip()
+    status = get_rembg_status(clean_model)
+    installed_now = False
+
+    if not status["installed"]:
+        _report(18, "正在自动安装轻量推理引擎 onnxruntime（约 25MB，不改动 pillow/numpy）")
+        pip_base = [sys.executable, "-m", "pip", "install", "--no-input"]
+        if proxy_clean:
+            pip_base.extend(["--proxy", proxy_clean])
+        cmds: list[list[str]] = [
+            [*pip_base, "onnxruntime"],
+            [*pip_base, "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "onnxruntime"],
+        ]
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            cmds.append([uv_bin, "pip", "install", "--python", sys.executable, "onnxruntime"])
+
+        last_err = ""
+        install_ok = False
+        for cmd in cmds:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if proc.returncode == 0:
+                    install_ok = True
+                    installed_now = True
+                    break
+                tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-4:]
+                last_err = " | ".join(line.strip() for line in tail if line.strip())
+            except Exception as exc:
+                last_err = str(exc)
+
+        importlib.invalidate_caches()
+        if not install_ok and not get_rembg_status(clean_model)["installed"]:
+            return {
+                **status,
+                "ok": False,
+                "error": (
+                    f"自动安装 onnxruntime 失败：{last_err or '未知错误'}。"
+                    "请检查网络、填写代理，或手动执行：pip install onnxruntime"
+                ),
+            }
+
+    model_path = Path(status["model_path"])
+    if force_redownload or not (model_path.is_file() and model_path.stat().st_size > 1024 * 1024):
+        _ORT_SESSION_CACHE.pop(f"{clean_model}:{model_path}", None)
+        _report(52, f"准备下载 {clean_model}.onnx 权重文件")
+        try:
+            _download_rembg_weights_atomic(
+                clean_model, model_path, proxy=proxy_clean, progress_cb=_report
+            )
+        except Exception as exc:
+            updated = get_rembg_status(clean_model)
+            return {
+                **updated,
+                "ok": False,
+                "error": f"权重下载失败：{exc}。可填写代理重试，或手动下载 {clean_model}.onnx 放入 {model_path}",
+            }
+
+    _report(94, f"正在加载并校验 {clean_model} 推理会话")
+    try:
+        importlib.invalidate_caches()
+        _get_ort_session(clean_model)
+        updated = get_rembg_status(clean_model)
+        _report(100, "本机 AI 视觉抠图已就绪")
+        return {**updated, "ok": True, "installed_now": installed_now}
+    except Exception as exc:
+        updated = get_rembg_status(clean_model)
+        return {**updated, "ok": False, "error": f"初始化本机 AI 抠图模型失败：{exc}"}
+
+
+def keyout_portrait_with_rembg(image_bytes: bytes, *, model_name: str = "isnet-anime") -> bytes:
+    """Lightweight pure-onnxruntime semantic cutout (isnet-anime / u2net / u2netp) without heavy rembg deps."""
+    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
+    sess = _get_ort_session(clean_model)
+    input_name = sess.get_inputs()[0].name
+
+    with Image.open(io.BytesIO(image_bytes)) as raw:
+        rgb_img = raw.convert("RGB")
+        orig_w, orig_h = rgb_img.size
+
+        if clean_model == "isnet-anime":
+            target_size = (1024, 1024)
+            resized = rgb_img.resize(target_size, Image.Resampling.BILINEAR)
+            arr = np.asarray(resized, dtype=np.float32) / 255.0
+            arr = (arr - 0.5) / 1.0
+        else:
+            target_size = (320, 320)
+            resized = rgb_img.resize(target_size, Image.Resampling.LANCZOS)
+            arr = np.asarray(resized, dtype=np.float32)
+            mx = float(np.max(arr))
+            if mx > 1e-6:
+                arr = arr / mx
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+            arr = (arr - mean) / std
+
+        tensor = np.transpose(arr, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
+        ort_outs = sess.run(None, {input_name: tensor})
+        pred = np.asarray(ort_outs[0], dtype=np.float32)
+        while pred.ndim > 2:
+            pred = pred[0]
+        p_min = float(pred.min())
+        p_max = float(pred.max())
+        norm = (pred - p_min) / max(p_max - p_min, 1e-6)
+        mask_img = Image.fromarray((np.clip(norm, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L")
+        mask_full = mask_img.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+
+        rgba = rgb_img.convert("RGBA")
+        rgba.putalpha(mask_full)
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+def merge_ai_person_mask_with_chroma(raw_image_bytes: bytes, ai_rgba_bytes: bytes) -> bytes:
+    """Fuse AI person alpha (protects eyes/hair/attire 100%) with chroma-key cutout (preserves local themed scenery)."""
+    chroma_bytes = keyout_portrait_background_rgba(raw_image_bytes)
+    with Image.open(io.BytesIO(raw_image_bytes)) as raw_img, \
+         Image.open(io.BytesIO(chroma_bytes)) as ch_img, \
+         Image.open(io.BytesIO(ai_rgba_bytes)) as ai_img:
+        raw_rgba = raw_img.convert("RGBA")
+        ch_rgba = ch_img.convert("RGBA")
+        if ai_img.size != ch_rgba.size:
+            ai_rgba = ai_img.convert("RGBA").resize(ch_rgba.size, Image.Resampling.LANCZOS)
+        else:
+            ai_rgba = ai_img.convert("RGBA")
+        if raw_rgba.size != ch_rgba.size:
+            raw_rgba = raw_rgba.resize(ch_rgba.size, Image.Resampling.LANCZOS)
+
+        raw_arr = np.asarray(raw_rgba, dtype=np.uint8)
+        ch_arr = np.asarray(ch_rgba, dtype=np.uint8).copy()
+        ai_alpha = np.asarray(ai_rgba, dtype=np.uint8)[:, :, 3]
+
+        # 1. Union alpha: keep both themed scenery (chroma) and full character subject (AI)
+        merged_alpha = np.maximum(ch_arr[:, :, 3], ai_alpha)
+        # 2. Restore untouched original RGB inside high-confidence AI person interior so pupils/hair never despill
+        person_interior = ai_alpha >= 200
+        ch_arr[person_interior, :3] = raw_arr[person_interior, :3]
+        ch_arr[:, :, 3] = merged_alpha
+
+        buf = io.BytesIO()
+        Image.fromarray(ch_arr, mode="RGBA").save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+def _extract_remote_cutout_bytes(raw_body: bytes, content_type: str) -> bytes:
+    """Decode remote cutout HTTP response (binary image or JSON with base64/data_url field) to RGBA PNG."""
+    import base64
+    import json
+
+    ct = str(content_type or "").lower()
+    is_magic_img = (
+        raw_body.startswith(b"\x89PNG\r\n\x1a\n")
+        or (raw_body[:4] == b"RIFF" and raw_body[8:12] == b"WEBP")
+        or raw_body.startswith(b"\xff\xd8\xff")
+    )
+    img_raw = b""
+    if ct.startswith("image/") or is_magic_img:
+        img_raw = raw_body
+    else:
+        try:
+            data = json.loads(raw_body.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise RuntimeError(f"远程抠图服务未返回图片或合法 JSON：{exc}") from exc
+        if isinstance(data, dict):
+            candidates: list[Any] = [
+                data.get("image"),
+                data.get("data_url"),
+                data.get("result"),
+                data.get("output"),
+                data.get("result_b64"),
+            ]
+            nested = data.get("data")
+            if isinstance(nested, str):
+                candidates.append(nested)
+            elif isinstance(nested, dict):
+                candidates.extend(
+                    [nested.get("image"), nested.get("data_url"), nested.get("result"), nested.get("result_b64")]
+                )
+            for cand in candidates:
+                if isinstance(cand, str) and cand.strip():
+                    val = cand.strip()
+                    if "," in val and val.startswith("data:"):
+                        val = val.split(",", 1)[1]
+                    try:
+                        img_raw = base64.b64decode(val)
+                        break
+                    except Exception:
+                        continue
+    if not img_raw:
+        raise RuntimeError("远程抠图服务响应中未包含有效的图片数据。")
+    with Image.open(io.BytesIO(img_raw)) as img:
+        rgba = img.convert("RGBA")
+        buf = io.BytesIO()
+        rgba.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+
+async def keyout_portrait_remote_async(
+    image_bytes: bytes,
+    *,
+    protocol: str = "rembg_http",
+    url: str = "",
+    api_key: str = "",
+    model_name: str = "",
+    timeout_seconds: int = 45,
+    proxy: str = "",
+) -> bytes:
+    """Call a remote HTTP background-removal service (rembg HTTP / remove.bg / custom JSON) and return RGBA PNG."""
+    import base64
+    import aiohttp
+
+    endpoint = str(url or "").strip()
+    if not endpoint or not (endpoint.startswith("http://") or endpoint.startswith("https://")):
+        raise ValueError("请配置以 http:// 或 https:// 开头的远程抠图接口地址。")
+    proto = str(protocol or "rembg_http").strip().lower()
+    if proto not in ("rembg_http", "removebg", "custom_json"):
+        proto = "rembg_http"
+    key = str(api_key or "").strip()
+    model = str(model_name or "").strip()
+    timeout = max(5, min(180, int(timeout_seconds or 45)))
+    proxy_url = str(proxy or "").strip() or None
+
+    headers: dict[str, str] = {}
+    post_kwargs: dict[str, Any] = {"proxy": proxy_url}
+
+    if proto == "removebg":
+        if key:
+            headers["X-Api-Key"] = key
+        form = aiohttp.FormData()
+        form.add_field("image_file", image_bytes, filename="portrait.png", content_type="image/png")
+        form.add_field("size", "auto")
+        if model:
+            form.add_field("type", model)
+        post_kwargs["data"] = form
+    elif proto == "custom_json":
+        headers["Content-Type"] = "application/json"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        body: dict[str, Any] = {"image": f"data:image/png;base64,{b64}"}
+        if model:
+            body["model"] = model
+        post_kwargs["json"] = body
+    else:
+        # rembg_http (compatible with `rembg s` -> POST /api/remove, multipart `file`)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        form = aiohttp.FormData()
+        form.add_field("file", image_bytes, filename="portrait.png", content_type="image/png")
+        if model:
+            form.add_field("model", model)
+        post_kwargs["data"] = form
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+        async with session.post(endpoint, headers=headers, **post_kwargs) as resp:
+            raw_body = await resp.read()
+            if resp.status >= 400:
+                snippet = raw_body.decode("utf-8", errors="replace")[:200].strip()
+                raise RuntimeError(f"远程抠图服务返回 HTTP {resp.status}：{snippet or '请求失败'}")
+            return _extract_remote_cutout_bytes(raw_body, resp.headers.get("Content-Type", ""))
+
+
 def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
     """Remove solid chroma-key (green/magenta/blue) or neutral studio background into transparent RGBA PNG."""
     with Image.open(io.BytesIO(image_bytes)) as raw:
@@ -603,19 +1044,27 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         else:
             chroma_hue_match = (hue >= 202.0) & (hue <= 252.0) & (sat > 0.26) & (val > 0.14) & (score > 14.0)
 
-        # Chroma-dominant exterior pixels plus enclosed chroma-screen pockets (between legs / wavy hair)
+        # Chroma-dominant exterior pixels plus strictly-verified enclosed chroma-screen pockets (between legs / arms).
+        # Interior holes must stay close to the actual border backdrop RGB & exceed minimum area so pupils/gems stay opaque.
         if chroma_mode == "red":
             cand = ((score > 48.0) & (sat > 0.45)) | ((dist_bg < 52.0) & (score > 16.0)) | chroma_hue_match
-            inner_holes = ((score > 80.0) & (dist_bg < 95.0) & (sat > 0.55)) | (
-                chroma_hue_match & (score > 58.0) & (sat > 0.58)
-            )
+            inner_holes = (score > 80.0) & (dist_bg < 68.0) & (sat > 0.58)
+        elif chroma_mode == "green":
+            cand = (score > 14.0) | ((dist_bg < 52.0) & (score > 4.0)) | chroma_hue_match
+            inner_holes = ((score > 52.0) & (dist_bg < 95.0)) | (chroma_hue_match & (score > 20.0) & (sat > 0.30))
         else:
             cand = (score > 14.0) | ((dist_bg < 52.0) & (score > 4.0)) | chroma_hue_match
-            inner_holes = ((score > 58.0) & (dist_bg < 95.0)) | (chroma_hue_match & (score > 20.0) & (sat > 0.30))
+            inner_holes = (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
 
         ext_bg = _edge_connected_bg_mask(cand)
+        inner_only = inner_holes & (~ext_bg)
+        min_hole_px = max(96, int(h * w * 0.0008))
+        if np.any(inner_only):
+            inner_holes = _filter_small_connected_components(inner_only, min_hole_px)
+        else:
+            inner_holes = np.zeros_like(ext_bg, dtype=bool)
 
-        if np.any(inner_holes & (~ext_bg)):
+        if np.any(inner_holes):
             for _ in range(12):
                 grown = (
                     np.asarray(
@@ -936,15 +1385,34 @@ _APPEARANCE_COLOR_CUES: tuple[tuple[str, str], ...] = (
     ("冰蓝", "blue"),
     ("天蓝", "blue"),
     ("雾蓝", "blue"),
+    ("蓝瞳", "blue"),
+    ("蓝眼", "blue"),
+    ("蓝眸", "blue"),
     ("红发", "red"),
     ("酒红", "red"),
     ("绯红", "red"),
+    ("红瞳", "red"),
+    ("红眼", "red"),
+    ("绯瞳", "red"),
+    ("赤瞳", "red"),
     ("粉发", "pink"),
     ("樱粉", "pink"),
+    ("粉瞳", "pink"),
+    ("粉眼", "pink"),
+    ("粉眸", "pink"),
     ("紫发", "purple"),
     ("淡紫", "purple"),
+    ("浅紫", "purple"),
+    ("紫瞳", "purple"),
+    ("紫眼", "purple"),
+    ("紫眸", "purple"),
+    ("堇色", "purple"),
     ("绿发", "green"),
     ("翠绿", "green"),
+    ("绿瞳", "green"),
+    ("绿眼", "green"),
+    ("碧瞳", "green"),
+    ("翠瞳", "green"),
 )
 
 
@@ -964,10 +1432,10 @@ def choose_optimal_chroma_screen(
         if cue in text:
             all_colors.add(fam)
 
-    best_key = "magenta"
+    best_key = "green"
     best_score = 10**9
-    # Ordered preference breaks ties gracefully (magenta / red / green avoid blue hair cast; blue fallback)
-    for idx, key in enumerate(("magenta", "red", "green", "blue")):
+    # Prefer green first when neutral (furthest from skin/pink/purple pupils), magenta/red when green/blue conflict
+    for idx, key in enumerate(("green", "magenta", "red", "blue")):
         penalties = _CHROMA_PENALTY_MATRIX[key]
         score = sum(penalties.get(c, 0) for c in all_colors) * 10 + idx
         if score < best_score:

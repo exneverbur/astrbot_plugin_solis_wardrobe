@@ -41,7 +41,7 @@ function renderAtelierView() {
           return `
             <div class="mini-garment-card ${isActive ? "active" : ""} ${isLocked ? "locked" : ""}" draggable="true" data-drag-garment-id="${escapeHtml(g.id)}" data-drag-garment-slot="${escapeHtml(g.slot)}" data-pick-garment="${escapeHtml(g.id)}" data-pick-slot="${escapeHtml(g.slot)}">
               <div class="mini-thumb-box">
-                <img data-media-id="${escapeHtml(g.media_id)}" data-thumb="320" alt="${escapeHtml(g.name)}" />
+                <img data-media-id="${escapeHtml(g.media_id)}" data-sw-thumb-px="320" alt="${escapeHtml(g.name)}" />
               </div>
               <div class="mini-garment-meta">
                 <div class="mini-garment-name" title="${escapeHtml(g.name)}">${g.dominant_hex ? `<span class="garment-color-chip" style="background:${escapeHtml(g.dominant_hex)};"></span>` : ""}${escapeHtml(g.name)}</div>
@@ -72,7 +72,7 @@ function renderAtelierView() {
             <button class="board-remove-btn" type="button" data-remove-slot="${escapeHtml(slotKey)}" aria-label="移出画板">✕</button>
           </div>
           <div class="board-tile-media">
-            <img data-media-id="${escapeHtml(g.media_id)}" data-thumb="320" alt="${escapeHtml(g.name)}" />
+            <img data-media-id="${escapeHtml(g.media_id)}" data-sw-thumb-px="320" alt="${escapeHtml(g.name)}" />
           </div>
           <div class="board-tile-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div>
         </div>`;
@@ -102,11 +102,11 @@ function renderAtelierView() {
         </div>
       </div>`;
   } else if (stageView === "tryon" && ui.composer.tryonMediaId) {
-    stageImageHtml = `<img id="stage-preview-img" data-media-id="${escapeHtml(ui.composer.tryonMediaId)}" data-thumb="0" alt="试穿定妆照预览" />`;
+    stageImageHtml = `<img id="stage-preview-img" data-media-id="${escapeHtml(ui.composer.tryonMediaId)}" data-sw-thumb-px="0" alt="试穿定妆照预览" />`;
   } else if (ui.composer.collageDataUrl) {
     stageImageHtml = `<img id="stage-preview-img" src="${ui.composer.collageDataUrl}" alt="动态穿搭参考板预览" />`;
   } else if (ui.composer.collageMediaId) {
-    stageImageHtml = `<img id="stage-preview-img" data-media-id="${escapeHtml(ui.composer.collageMediaId)}" data-thumb="0" alt="动态穿搭参考板" />`;
+    stageImageHtml = `<img id="stage-preview-img" data-media-id="${escapeHtml(ui.composer.collageMediaId)}" data-sw-thumb-px="0" alt="动态穿搭参考板" />`;
   } else {
     stageImageHtml = `<div class="stage-placeholder">
       <p class="eyebrow">STYLING CANVAS</p>
@@ -275,8 +275,13 @@ function renderWardrobeView() {
   const batch = ui.wardrobeBatch || { active: false, selectedIds: [] };
   const selectedSet = new Set(batch.selectedIds || []);
   const selCount = selectedSet.size;
-  const cardsHtml = filtered.length
-    ? filtered
+  const wSize = Math.max(1, Number(ui.wardrobePageSize || 24));
+  const wPages = Math.max(1, Math.ceil(filtered.length / wSize));
+  ui.wardrobePage = Math.max(1, Math.min(wPages, Number(ui.wardrobePage || 1)));
+  const pageItems = filtered.slice((ui.wardrobePage - 1) * wSize, ui.wardrobePage * wSize);
+
+  const cardsHtml = pageItems.length
+    ? pageItems
         .map((g, idx) => {
           const isSelected = batch.active && selectedSet.has(g.id);
           const giftBadge = !batch.active && g.gifted_by ? `<span class="corner-badge-right">赠礼 · ${escapeHtml(g.gifted_by)}</span>` : "";
@@ -296,7 +301,7 @@ function renderWardrobeView() {
                 ${batchCheckHtml}
                 ${giftBadge}
                 ${authorBadgeHtml}
-                <img data-media-id="${escapeHtml(g.media_id)}" data-thumb="480" alt="${escapeHtml(g.name)}" />
+                <img data-media-id="${escapeHtml(g.media_id)}" data-sw-thumb-px="480" alt="${escapeHtml(g.name)}" />
               </div>
               <div class="card-body">
                 <h3 class="card-title">${g.dominant_hex ? `<span class="garment-color-chip" style="background:${escapeHtml(g.dominant_hex)};"></span>` : ""}${escapeHtml(g.name)}</h3>
@@ -384,6 +389,7 @@ function renderWardrobeView() {
     </div>
 
     <div class="editorial-grid">${cardsHtml}</div>
+    ${renderPagerBar("wardrobe", ui.wardrobePage, wSize, filtered.length)}
   `;
   bindLazyImages(host);
 }
@@ -397,11 +403,9 @@ function renderJournalView() {
   const curTab = ui.journalTab === "archived" ? "archived" : "active";
   const counts = ui.photoCounts || { active: 0, archived: 0 };
   const retentionDays = Number((((ui.settings || {}).runtime || {}).archive_retention_days) || 14);
-  const filtered = ui.photos.filter((p) => {
-    if (jf.mode && p.mode !== jf.mode) return false;
-    if (jf.outfit_id && p.outfit_id !== jf.outfit_id) return false;
-    return true;
-  });
+  const jSize = Math.max(1, Number(ui.journalPageSize || 24));
+  const filtered = Array.isArray(ui.journalPhotos) ? ui.journalPhotos : [];
+  const totalCount = Number(ui.journalTotal || filtered.length || 0);
 
   const modeOpts = `<option value="">全部摄影模式</option>`
     + `<option value="portrait" ${jf.mode === "portrait" ? "selected" : ""}>套装立绘</option>`
@@ -426,7 +430,7 @@ function renderJournalView() {
           <article class="photo-card" style="--stagger-i:${idx % 12};">
             <div class="card-media-box" data-open-photo="${idx}" style="cursor:pointer;">
               <span class="corner-badge">${escapeHtml(photoModeLabel(p.mode))}</span>
-              <img data-media-id="${escapeHtml(p.media_id)}" data-thumb="520" alt="${escapeHtml(p.intent || "影像记录")}" />
+              <img data-media-id="${escapeHtml(p.media_id)}" data-sw-thumb-px="520" alt="${escapeHtml(p.intent || "影像记录")}" />
             </div>
             <div class="card-body">
               <div class="meta-label tabular" style="display:flex;justify-content:space-between;gap:6px;align-items:center;">
@@ -487,10 +491,11 @@ function renderJournalView() {
     <div class="filter-bar">
       <div style="width:180px;"><select id="jf-mode">${modeOpts}</select></div>
       <div style="width:220px;"><select id="jf-outfit">${outfitOpts}</select></div>
-      <span class="field-hint tabular">当前显示 ${filtered.length} 幅</span>
+      <span class="field-hint tabular">本页 ${filtered.length} 幅 / 共 ${totalCount} 幅</span>
     </div>
 
     <div class="editorial-grid">${gridHtml}</div>
+    ${renderPagerBar("journal", ui.journalPage, jSize, totalCount)}
   `;
   bindLazyImages(host);
 }

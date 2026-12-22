@@ -2441,6 +2441,81 @@ class RelayProviderMockTests(unittest.TestCase):
             finally:
                 storage.close()
 
+    def test_chroma_key_preserves_purple_pupils_and_eye_color_cues(self) -> None:
+        """Purple pupils inside a character face must stay opaque, and '紫瞳' must avoid magenta backdrop."""
+        from PIL import Image, ImageDraw
+        import io
+        import numpy as np
+        from astrbot_plugin_solis_wardrobe.core.collage import (
+            choose_optimal_chroma_screen,
+            keyout_portrait_background_rgba,
+        )
+
+        # 1. '紫瞳' appearance text must never pick magenta screen
+        key, _ = choose_optimal_chroma_screen({"pink", "white"}, (), appearance_text="金发紫瞳少女")
+        self.assertEqual(key, "green")
+
+        # 2. Even on a magenta screen, small dark-purple pupils inside the face must NOT be punched transparent
+        img = Image.new("RGB", (320, 240), (255, 0, 255))
+        draw = ImageDraw.Draw(img)
+        # Warm skin face circle in center
+        draw.ellipse((110, 60, 210, 160), fill=(252, 224, 206))
+        # Two small purple anime pupils inside the face (even with magenta-ish hue!)
+        draw.ellipse((134, 96, 148, 114), fill=(155, 70, 185))
+        draw.ellipse((172, 96, 186, 114), fill=(155, 70, 185))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        out_bytes = keyout_portrait_background_rgba(buf.getvalue())
+        out_arr = np.asarray(Image.open(io.BytesIO(out_bytes)).convert("RGBA"))
+        # Outer corner must be transparent
+        self.assertEqual(int(out_arr[4, 4, 3]), 0)
+        # Both purple pupils must remain fully opaque!
+        self.assertGreater(int(out_arr[105, 141, 3]), 240)
+        self.assertGreater(int(out_arr[105, 179, 3]), 240)
+
+    def test_media_thumb_atomic_and_corrupt_self_heal(self) -> None:
+        """Corrupt cached .webp thumb file is automatically rebuilt on read."""
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            media = MediaStore(Path(td) / "m")
+            mid = media.save_bytes("garments", _sample_png((120, 180, 220)))
+            safe_key = hashlib.sha256(f"{mid}:240".encode("utf-8")).hexdigest()[:24]
+            bad_thumb = media.thumb_dir / f"{safe_key}.webp"
+            bad_thumb.write_bytes(b"corrupt")
+            data_url = media.read_data_url(mid, thumb_px=240)
+            self.assertTrue(data_url.startswith("data:image/"))
+            rebuilt = bad_thumb.read_bytes()
+            self.assertGreater(len(rebuilt), 16)
+            self.assertEqual(rebuilt[:4], b"RIFF")
+
+    def test_remote_cutout_response_decoding_and_secret_preserve(self) -> None:
+        """Remote cutout parser decodes both raw PNG and JSON data_url responses, and storage preserves masked remote_api_key."""
+        import base64
+        import json
+        from astrbot_plugin_solis_wardrobe.core.collage import _extract_remote_cutout_bytes
+
+        png_bytes = _sample_png((180, 120, 210))
+        # 1. Raw image/png binary response
+        out_raw = _extract_remote_cutout_bytes(png_bytes, "image/png")
+        self.assertTrue(out_raw.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 2. JSON data_url response
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        json_body = json.dumps({"ok": True, "data": {"image": f"data:image/png;base64,{b64}"}}).encode("utf-8")
+        out_json = _extract_remote_cutout_bytes(json_body, "application/json")
+        self.assertTrue(out_json.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 3. Secret key preservation with __KEEP__
+        with tempfile.TemporaryDirectory() as td:
+            st = WardrobeStorage(Path(td) / "w.db")
+            try:
+                st.save_settings({"portrait_cutout": {"mode": "remote", "remote_url": "http://127.0.0.1:7000/api/remove", "remote_api_key": "sk-cutout-secret-9999"}})
+                st.save_settings({"portrait_cutout": {"mode": "remote", "remote_api_key": "__KEEP__"}})
+                self.assertEqual(st.get_settings()["portrait_cutout"]["remote_api_key"], "sk-cutout-secret-9999")
+            finally:
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

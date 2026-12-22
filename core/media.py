@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 import re
+import uuid
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from PIL import Image
 
@@ -137,29 +139,55 @@ class MediaStore:
             raise FileNotFoundError(f"媒体文件不存在：{media_id}")
         ext = path.suffix.lstrip(".").lower()
         if thumb_px and thumb_px > 0:
-            thumb_bytes = self._get_or_create_thumb(media_id, path, int(thumb_px))
+            thumb_bytes, thumb_mime = self._get_or_create_thumb(media_id, path, int(thumb_px))
             b64 = base64.b64encode(thumb_bytes).decode("ascii")
-            return f"data:image/webp;base64,{b64}"
+            return f"data:{thumb_mime};base64,{b64}"
         raw = path.read_bytes()
         mime = _MIME_BY_EXT.get(ext, "image/png")
         b64 = base64.b64encode(raw).decode("ascii")
         return f"data:{mime};base64,{b64}"
 
-    def _get_or_create_thumb(self, media_id: str, source_path: Path, max_px: int) -> bytes:
+    def _get_or_create_thumb(self, media_id: str, source_path: Path, max_px: int) -> tuple[bytes, str]:
         safe_key = hashlib.sha256(f"{media_id}:{max_px}".encode("utf-8")).hexdigest()[:24]
         thumb_path = self.thumb_dir / f"{safe_key}.webp"
         if thumb_path.is_file():
-            return thumb_path.read_bytes()
+            try:
+                cached = thumb_path.read_bytes()
+                if len(cached) >= 16 and cached[:4] == b"RIFF" and cached[8:12] == b"WEBP":
+                    return cached, "image/webp"
+            except OSError:
+                pass
+            try:
+                thumb_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         with Image.open(source_path) as img:
             copy = img.copy()
             if copy.mode not in ("RGB", "RGBA"):
                 copy = copy.convert("RGBA")
             copy.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            copy.save(buf, format="WEBP", quality=86)
-            data = buf.getvalue()
-        thumb_path.write_bytes(data)
-        return data
+            try:
+                copy.save(buf, format="WEBP", quality=86)
+                data = buf.getvalue()
+                mime = "image/webp"
+            except Exception:
+                buf = io.BytesIO()
+                copy.save(buf, format="PNG", optimize=True)
+                return buf.getvalue(), "image/png"
+
+        # Atomic write via temp file + os.replace to prevent torn reads under concurrency
+        tmp_path = self.thumb_dir / f".{safe_key}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_path.write_bytes(data)
+            os.replace(tmp_path, thumb_path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return data, mime
 
     def list_assets(
         self,

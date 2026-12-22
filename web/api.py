@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from astrbot.api.web import error_response, json_response, request, stream_response
 
+from ..core.collage import get_rembg_status, keyout_portrait_remote_async, prepare_rembg_model
 from ..core.constants import (
     CARD_STYLES,
     CLIMATE_BANDS,
@@ -66,6 +67,15 @@ def _sanitized_settings(raw: dict[str, Any]) -> dict[str, Any]:
             for item in providers["photo_pool"]
         ]
     out["providers"] = providers
+    cut = out.get("portrait_cutout")
+    if isinstance(cut, dict):
+        c_copy = dict(cut)
+        raw_ck = str(c_copy.pop("remote_api_key", "") or "")
+        c_copy["remote_api_key_configured"] = bool(raw_ck)
+        c_copy["remote_api_key_masked"] = (
+            f"••••{raw_ck[-4:]}" if len(raw_ck) >= 4 else ("••••" if raw_ck else "")
+        )
+        out["portrait_cutout"] = c_copy
     return out
 
 
@@ -215,6 +225,9 @@ class WardrobeWebController:
                     ] or list(CARD_STYLES),
                     "max_author_len": MAX_AUTHOR_NAME_LEN,
                     "font_status": check_cjk_font_status(),
+                    "rembg_status": get_rembg_status(
+                        str(((svc.storage.get_settings().get("portrait_cutout") or {}).get("rembg_model")) or "isnet-anime")
+                    ),
                     "safety_defaults": {
                         "anchor_template": DEFAULT_SAFETY_ANCHOR_TEMPLATE,
                         "replacements": [dict(x) for x in DEFAULT_SAFETY_REPLACEMENTS],
@@ -268,7 +281,9 @@ class WardrobeWebController:
         except (TypeError, ValueError):
             thumb_px = 0
         try:
-            data_url = self.plugin.service.media.read_data_url(mid, thumb_px=thumb_px)
+            data_url = await asyncio.to_thread(
+                self.plugin.service.media.read_data_url, mid, thumb_px=thumb_px
+            )
             return json_response({"ok": True, "media_id": mid, "data_url": data_url})
         except Exception as exc:
             return json_response({"ok": False, "error": str(exc)})
@@ -1039,17 +1054,29 @@ class WardrobeWebController:
             return guard
         self.plugin.service.maybe_purge_expired_archives()
         st_filter = str(request.query.get("status") or "active").strip().lower()
+        oid_filter = str(request.query.get("outfit_id") or "")
+        mode_filter = str(request.query.get("mode") or "")
+        limit = int(request.query.get("limit") or 200)
+        offset = int(request.query.get("offset") or 0)
         items = self.plugin.service.storage.list_photos(
-            outfit_id=str(request.query.get("outfit_id") or ""),
-            mode=str(request.query.get("mode") or ""),
+            outfit_id=oid_filter,
+            mode=mode_filter,
             status=st_filter,
-            limit=int(request.query.get("limit") or 200),
-            offset=int(request.query.get("offset") or 0),
+            limit=limit,
+            offset=offset,
+        )
+        total = self.plugin.service.storage.count_photos(
+            outfit_id=oid_filter,
+            mode=mode_filter,
+            status=st_filter,
         )
         return json_response(
             {
                 "ok": True,
                 "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
                 "counts": self.plugin.service.storage.photo_counts(),
             }
         )
@@ -1227,6 +1254,78 @@ class WardrobeWebController:
                     cfg[k] = photo_cfg.get(k, "")
         return cfg
 
+    async def api_settings_rembg_prepare(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        model_name = str(payload.get("rembg_model") or "isnet-anime").strip() or "isnet-anime"
+        if model_name not in ("isnet-anime", "u2net", "u2netp"):
+            model_name = "isnet-anime"
+        svc = self.plugin.service
+        saved_cut = svc.storage.get_settings().get("portrait_cutout") or {}
+        rembg_proxy = str(
+            payload.get("rembg_proxy") if "rembg_proxy" in payload else (saved_cut.get("rembg_proxy") or "")
+        ).strip()
+        tid = svc._start_task("rembg_setup", f"配置本机 AI 抠图 · {model_name}", stage="检测依赖环境", progress=10)
+        try:
+            res = await asyncio.to_thread(
+                prepare_rembg_model,
+                model_name,
+                proxy=rembg_proxy,
+                force_redownload=bool(payload.get("force_redownload", False)),
+                progress_cb=lambda pct, stg: svc._update_task(tid, progress=pct, stage=stg),
+            )
+            if res.get("ok"):
+                svc.storage.save_settings(
+                    {"portrait_cutout": {"mode": "rembg", "rembg_model": model_name, "rembg_proxy": rembg_proxy}}
+                )
+                svc._finish_task(tid, ok=True, stage="本机 AI 抠图已启用", detail=model_name)
+            else:
+                svc._finish_task(tid, ok=False, stage="配置未完成", error=str(res.get("error") or ""))
+            return json_response(res)
+        except Exception as exc:
+            svc._finish_task(tid, ok=False, stage="配置异常", error=str(exc))
+            return json_response({"ok": False, "error": str(exc)})
+
+    async def api_settings_cutout_test(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        import io as _io
+        import time as _time
+        from PIL import Image as _Image, ImageDraw as _ImageDraw
+
+        saved_cut = dict((self.plugin.service.storage.get_settings().get("portrait_cutout") or {}))
+        submitted = dict(payload.get("config") or payload)
+        sub_key = str(submitted.get("remote_api_key") or "")
+        if not sub_key or sub_key == "__KEEP__" or sub_key.startswith("••••"):
+            api_key = str(saved_cut.get("remote_api_key") or "")
+        else:
+            api_key = sub_key
+        img = _Image.new("RGB", (96, 96), (0, 255, 0))
+        _ImageDraw.Draw(img).ellipse((24, 24, 72, 72), fill=(240, 180, 190))
+        buf = _io.BytesIO()
+        img.save(buf, format="PNG")
+        t0 = _time.perf_counter()
+        try:
+            out_bytes = await keyout_portrait_remote_async(
+                buf.getvalue(),
+                protocol=str(submitted.get("remote_protocol") or saved_cut.get("remote_protocol") or "rembg_http"),
+                url=str(submitted.get("remote_url") or saved_cut.get("remote_url") or ""),
+                api_key=api_key,
+                model_name=str(submitted.get("remote_model") or saved_cut.get("remote_model") or ""),
+                timeout_seconds=int(submitted.get("remote_timeout") or saved_cut.get("remote_timeout") or 45),
+                proxy=str(submitted.get("remote_proxy") or saved_cut.get("remote_proxy") or ""),
+            )
+            ms = int((_time.perf_counter() - t0) * 1000)
+            return json_response(
+                {"ok": True, "message": f"远程抠图连通正常，成功返回 RGBA 透明图（{len(out_bytes)} B，耗时 {ms} ms）。"}
+            )
+        except Exception as exc:
+            return json_response({"ok": False, "message": str(exc)})
+
     async def api_providers_test(self):
         payload = await request.json(default={}) or {}
         guard = self._guard(payload)
@@ -1313,6 +1412,8 @@ def register_wardrobe_web_apis(plugin: "SolisWardrobePlugin") -> None:
         (f"/{p}/packs/import", ctrl.api_packs_import, ["POST"], "导入服装包压缩档"),
         (f"/{p}/settings/get", ctrl.api_settings_get, ["GET"], "读取工作台配置"),
         (f"/{p}/settings/save", ctrl.api_settings_save, ["POST"], "保存工作台配置"),
+        (f"/{p}/settings/rembg-prepare", ctrl.api_settings_rembg_prepare, ["POST"], "按需下载并启用本地 AI 去背模型"),
+        (f"/{p}/settings/cutout-test", ctrl.api_settings_cutout_test, ["POST"], "测试远程抠图服务连通性"),
         (f"/{p}/providers/test", ctrl.api_providers_test, ["POST"], "测试生图供应商连通性"),
         (f"/{p}/providers/models", ctrl.api_providers_models, ["POST"], "拉取中转供应商模型列表"),
     ]

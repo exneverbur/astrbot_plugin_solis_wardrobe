@@ -1209,10 +1209,25 @@ textarea {
 .lightbox-meta {
   padding: 26px;
   color: #f5f1ea;
+  min-height: 0;
+  max-height: 88vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+  word-break: break-word;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.lightbox-meta::-webkit-scrollbar {
+  width: 6px;
+}
+
+.lightbox-meta::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.26);
+  border-radius: 999px;
 }
 
 .lightbox-close,
@@ -2434,7 +2449,7 @@ button:disabled {
   position: fixed;
   right: 24px;
   bottom: 24px;
-  z-index: 65;
+  z-index: 112;
   user-select: none;
   display: flex;
   flex-direction: column;
@@ -3761,6 +3776,7 @@ button:disabled {
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  max-width: min(880px, 92vw);
 }
 
 .deck-caption-text {
@@ -3769,6 +3785,10 @@ button:disabled {
   justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
+  max-height: 108px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 2px 6px;
 }
 
 .deck-dot-strip {
@@ -5340,6 +5360,22 @@ button:disabled {
 .tryon-custom-chip-del:hover {
   color: var(--accent-crimson);
   background: rgba(164, 58, 58, 0.08);
+}
+
+/* ---- Pagination Bar ---- */
+.editorial-pager {
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.editorial-pager-info {
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 
 @media (prefers-reduced-motion: reduce) {
