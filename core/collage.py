@@ -1172,18 +1172,18 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         hue[b_max] = (60.0 * ((rn[b_max] - gn[b_max]) / safe_df[b_max]) + 240.0) % 360.0
 
         if chroma_mode == "green":
-            # Green screen hue band ~78..168 deg (well clear of blue hair ~205..245 deg & skin ~15..45 deg)
-            chroma_hue_match = (hue >= 78.0) & (hue <= 168.0) & (sat > 0.24) & (val > 0.14) & (score > 14.0)
+            # Pure green screen hue band ~86..162 deg (protects olive-green foliage, blue hair & warm skin)
+            chroma_hue_match = (hue >= 86.0) & (hue <= 162.0) & (sat > 0.32) & (val > 0.16) & (score > 24.0)
         elif chroma_mode == "magenta":
-            chroma_hue_match = (hue >= 278.0) & (hue <= 328.0) & (sat > 0.26) & (val > 0.14) & (score > 14.0)
+            chroma_hue_match = (hue >= 282.0) & (hue <= 322.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
         elif chroma_mode == "red":
-            # High-saturation pure red band (~346..360 or 0..12 deg) so warm skin tones & pastel pink stay opaque
+            # High-saturation pure red band (~346..360 or 0..12 deg) so warm skin, walnut wood & pastel pink stay opaque
             chroma_hue_match = ((hue >= 346.0) | (hue <= 12.0)) & (sat > 0.52) & (val > 0.18) & (score > 46.0)
         else:
-            chroma_hue_match = (hue >= 202.0) & (hue <= 252.0) & (sat > 0.26) & (val > 0.14) & (score > 14.0)
+            chroma_hue_match = (hue >= 206.0) & (hue <= 248.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
 
         # Chroma-dominant exterior pixels plus strictly-verified enclosed chroma-screen pockets (between legs / arms).
-        # Interior holes must stay close to the actual border backdrop RGB & exceed minimum area so pupils/gems stay opaque.
+        # Every screen color requires a strict hue band + saturation guard so natural foliage/wood/petals/stone stay intact.
         if chroma_mode == "red":
             pure_red_band = (hue >= 346.0) | (hue <= 12.0)
             cand = (
@@ -1193,11 +1193,31 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
             )
             inner_holes = pure_red_band & (score > 72.0) & (dist_bg < 92.0) & (sat > 0.56)
         elif chroma_mode == "green":
-            cand = (score > 14.0) | ((dist_bg < 52.0) & (score > 4.0)) | chroma_hue_match
-            inner_holes = ((score > 52.0) & (dist_bg < 95.0)) | (chroma_hue_match & (score > 20.0) & (sat > 0.30))
+            pure_green_band = (hue >= 86.0) & (hue <= 162.0)
+            cand = (
+                (pure_green_band & (score > 26.0) & (sat > 0.30))
+                | ((dist_bg < 58.0) & (score > 10.0))
+                | chroma_hue_match
+            )
+            inner_holes = (pure_green_band & (score > 52.0) & (dist_bg < 95.0)) | (
+                chroma_hue_match & (score > 24.0) & (sat > 0.34)
+            )
+        elif chroma_mode == "magenta":
+            pure_mag_band = (hue >= 282.0) & (hue <= 322.0)
+            cand = (
+                (pure_mag_band & (score > 34.0) & (sat > 0.36))
+                | ((dist_bg < 58.0) & (score > 12.0))
+                | chroma_hue_match
+            )
+            inner_holes = pure_mag_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
         else:
-            cand = (score > 14.0) | ((dist_bg < 52.0) & (score > 4.0)) | chroma_hue_match
-            inner_holes = (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
+            pure_blue_band = (hue >= 206.0) & (hue <= 248.0)
+            cand = (
+                (pure_blue_band & (score > 34.0) & (sat > 0.36))
+                | ((dist_bg < 58.0) & (score > 12.0))
+                | chroma_hue_match
+            )
+            inner_holes = pure_blue_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
 
         ext_bg = _edge_connected_bg_mask(cand)
         inner_only = inner_holes & (~ext_bg)
