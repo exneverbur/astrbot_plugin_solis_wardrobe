@@ -141,8 +141,8 @@
 
 ### 自定义分享卡卡面（热插拔）
 分享卡样式采用独立注册表架构（`core/card_styles/`），**无需修改插件源码**即可扩展社区卡面：
-- 将自定义 `.py` 卡面脚本放入插件数据目录下的 `card_styles/`（如 `AstrBot/data/plugin_data/astrbot_plugin_solis_wardrobe/card_styles/my_style.py`），重载插件即可自动生效，前端卡面工坊动态识别并支持 1:1 拖拽缩放与羽化。
-- 完整 40 行最小示例与 API 说明请参阅 [自定义分享卡卡面开发指南 (CARD_STYLE_DEV.md)](CARD_STYLE_DEV.md)。
+- 将自定义 `.json` 模板（或包含 `style.json` 与自定义 `bg.png`/`fg.png` 的文件夹）放入插件数据目录下的 `card_styles/`（如 `AstrBot/data/plugin_data/astrbot_plugin_solis_wardrobe/card_styles/my_style/style.json`），重载插件即可自动生效，前端卡面工坊动态识别并支持 1:1 拖拽缩放与羽化。
+- 完整模板示例与字段说明请参阅 [自定义分享卡卡面开发指南 (CARD_STYLE_DEV.md)](CARD_STYLE_DEV.md)。
 
 ---
 
@@ -173,4 +173,4 @@
 
 ## 开源协议
 
-本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 协议开源。第三方开发者放置在数据目录 `card_styles/` 下的独立分享卡样式脚本可由作者自行选择开源协议。
+本项目采用 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 协议开源。第三方开发者放置在数据目录 `card_styles/` 下的独立声明式分享卡模板与素材可由作者自行选择开源协议。

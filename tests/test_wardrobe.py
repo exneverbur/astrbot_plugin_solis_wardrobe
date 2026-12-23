@@ -662,7 +662,7 @@ class RelayProviderMockTests(unittest.TestCase):
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
                     updated = asyncio.run(service.generate_tryon_for_outfit(target["id"]))
                 self.assertEqual(captured["aspect_ratio"], "4:3")
-                self.assertEqual(captured["ref_count"], 1)  # collage only, no sheet guide
+                self.assertEqual(captured["ref_count"], 2)  # outfit sheet and fallback layout
                 self.assertTrue(updated["tryon_media_id"])
                 details = updated.get("detail_media_ids") or {}
                 self.assertEqual(set(details.keys()), {"face", "attire", "lower"})
@@ -671,6 +671,40 @@ class RelayProviderMockTests(unittest.TestCase):
                         cw, ch = crop_im.size
                         self.assertEqual(cw, ch)
                         self.assertGreaterEqual(cw, 100)
+
+                portrait = storage.find_photo_by_media(target["id"], updated["tryon_media_id"])
+                source = portrait["target_media_id"]
+                self.assertTrue(media.exists(source))
+                self.assertIn(source, storage.referenced_media_ids())
+                self.assertEqual(portrait["extra"]["source_backdrop"], "chroma")
+                self.assertNotEqual(source, portrait["media_id"])
+                with patch.object(RelayImageProvider, "generate", side_effect=AssertionError("unexpected generation")):
+                    self.assertTrue(asyncio.run(service.recut_portrait(portrait["id"]))["reused"])
+                    storage.save_settings({"portrait_cutout": {"mode": "native_transparent"}})
+                    with self.assertRaisesRegex(ValueError, "原生透明"):
+                        asyncio.run(service.recut_portrait(portrait["id"]))
+                    storage.save_settings({"portrait_cutout": {"mode": "remote"}})
+                    with self.assertRaisesRegex(ValueError, "确认发送"):
+                        asyncio.run(service.recut_portrait(portrait["id"]))
+                    storage.save_settings({"portrait_cutout": {"mode": "chroma"}})
+                    altered = Image.open(media.resolve_path(portrait["media_id"])).convert("RGBA")
+                    altered.putpixel((300, 350), (1, 2, 3, 255))
+                    alternate = io.BytesIO()
+                    altered.save(alternate, format="PNG")
+                    with patch("astrbot_plugin_solis_wardrobe.core.wardrobe_service.keyout_portrait_background_rgba",
+                               return_value=alternate.getvalue()) as cut:
+                        version = asyncio.run(service.recut_portrait(portrait["id"]))["photo"]
+                        cut.assert_called_once_with(media.read_bytes(source))
+                    self.assertEqual(version["target_media_id"], source)
+                    self.assertNotEqual(version["media_id"], portrait["media_id"])
+                    self.assertEqual(storage.get_outfit(target["id"])["tryon_media_id"], portrait["media_id"])
+                    self.assertEqual(set(version["extra"]["detail_media_ids"]), {"face", "attire", "lower"})
+                    service.manual_purge_photos(photo_ids=[version["id"]])
+                    self.assertTrue(media.exists(source))
+                    legacy = storage.add_photo(session_id="studio", mode="portrait", outfit_id=target["id"],
+                                               media_id="tryon/legacy.png")
+                    with self.assertRaisesRegex(ValueError, "未保留"):
+                        asyncio.run(service.recut_portrait(legacy["id"]))
 
                 # Case 2: With VLM normalized coordinates
                 storage.save_settings(
@@ -922,6 +956,10 @@ class RelayProviderMockTests(unittest.TestCase):
 
                 async def _fake_gen(self_prov, req):
                     from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
+                    if req.aspect_ratio == "1:1":
+                        self.assertIn("下边缘止于肩线", req.prompt)
+                        self.assertEqual(len(req.references), 1)
+                        return ImageGenResult(ok=True, image_bytes=_sample_png((11, 22, 33)), ext="png", provider_label="mock-img")
                     self.assertEqual(req.aspect_ratio, "16:9")
                     self.assertIn("四视图", req.prompt)
                     self.assertIn("银发少女", req.prompt)
@@ -930,6 +968,10 @@ class RelayProviderMockTests(unittest.TestCase):
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
                     res = asyncio.run(service.generate_profile_reference(appearance_text=imp["appearance_text"]))
                 self.assertEqual(len(res["profile"]["ref_media_ids"]), 1)
+                self.assertTrue(res["headshot_media_id"])
+                self.assertIn(res["headshot_media_id"], storage.referenced_media_ids())
+                self.assertEqual(res["profile"]["headshots"][res["media_id"]], res["headshot_media_id"])
+                self.assertEqual(len(service._collect_profile_references(res["profile"])), 2)
                 self.assertEqual(res["profile"]["primary_ref_media_id"], res["media_id"])
 
                 storage.save_settings(
@@ -1083,8 +1125,10 @@ class RelayProviderMockTests(unittest.TestCase):
 
         self.assertEqual(_normalize_gemini_image_size("2K"), "2K")
         self.assertEqual(_normalize_gemini_image_size("hd"), "2K")
-        self.assertEqual(_normalize_openai_quality("4K"), "hd")
-        self.assertEqual(_normalize_openai_quality("1K"), "standard")
+        self.assertEqual(_normalize_openai_quality("4K"), "high")
+        self.assertEqual(_normalize_openai_quality("1K"), "medium")
+        self.assertEqual(_normalize_openai_quality("4K", "dall-e-3"), "hd")
+        self.assertEqual(_normalize_openai_quality("1K", "dall-e-3"), "standard")
 
         png = _sample_png((200, 190, 185))
         with tempfile.TemporaryDirectory() as td:
@@ -1110,19 +1154,21 @@ class RelayProviderMockTests(unittest.TestCase):
                         },
                     }
                 )
-                captured: list[tuple[str, str, str]] = []
+                captured: list[tuple[str, str, str, str, str]] = []
 
                 async def _fake_gen(self_prov, req):
                     from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
-                    captured.append((req.aspect_ratio, req.quality, self_prov.config.default_quality))
+                    # Legacy K-valued quality settings migrate to resolution, not rendering quality.
+                    captured.append((req.aspect_ratio, req.resolution, self_prov.config.default_resolution,
+                                     req.quality, self_prov.config.default_quality))
                     return ImageGenResult(ok=True, image_bytes=png, ext="png", provider_label="mock-gem")
 
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
                     asyncio.run(service.generate_photo(mode="selfie", intent="午后自拍", include_self=False))
                     asyncio.run(service.generate_photo(mode="take_photo", intent="街景随拍", include_self=False))
 
-                self.assertEqual(captured[0], ("9:16", "4K", "2K"))
-                self.assertEqual(captured[1], ("16:9", "", "2K"))
+                self.assertEqual(captured[0], ("9:16", "4K", "2K", "", ""))
+                self.assertEqual(captured[1], ("16:9", "", "2K", "", ""))
             finally:
                 storage.close()
 
@@ -1188,11 +1234,11 @@ class RelayProviderMockTests(unittest.TestCase):
                 self.assertNotIn("人物合规与画风锚点", captured_prompts[0])
                 self.assertNotIn("成年男性", captured_prompts[0])
                 self.assertIn("幼态", captured_prompts[0])
-                self.assertNotIn("人物合规与画风锚点", captured_prompts[1])
-                self.assertIn("幼态", captured_prompts[1])
+                self.assertNotIn("人物合规与画风锚点", captured_prompts[-1])
+                self.assertIn("幼态", captured_prompts[-1])
                 self.assertEqual(ref_res["profile"]["appearance_text"], "五官精致幼态，黑发青年")
                 tasks = service.list_tasks()
-                self.assertTrue(any(t.get("detail") == "角色四视图已保存" for t in tasks))
+                self.assertTrue(any(t.get("detail") == "头肩图未能生成，仅保留四视图。" for t in tasks))
 
                 # Opt-in enabling injects anchor in photo generation, still not forced in text-to-4-view
                 storage.save_settings({"safety_prompt": {"enabled": True}})
@@ -1216,9 +1262,9 @@ class RelayProviderMockTests(unittest.TestCase):
 
                 self.assertNotIn("人物合规与画风锚点", captured_optin[0])
                 self.assertNotIn("幼态", captured_optin[0])
-                self.assertIn("成年男性", captured_optin[1])
-                self.assertIn("三次元真人摄影质感", captured_optin[1])
-                self.assertNotIn("幼态", captured_optin[1])
+                self.assertIn("成年男性", captured_optin[-1])
+                self.assertIn("三次元真人摄影质感", captured_optin[-1])
+                self.assertNotIn("幼态", captured_optin[-1])
             finally:
                 storage.close()
 
@@ -1591,7 +1637,8 @@ class RelayProviderMockTests(unittest.TestCase):
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
                     asyncio.run(service.generate_tryon_for_outfit(green_outfit["id"]))
                     asyncio.run(service.generate_tryon_for_outfit(green_outfit["id"]))
-                self.assertIn("品红幕", prompts_seen[0])
+                self.assertNotIn("#FF0000", prompts_seen[0])
+                self.assertNotIn("#00FF00", prompts_seen[0])
                 self.assertIn("【本次专属置景与光影策划】", prompts_seen[0])
                 self.assertIn("人物姿态：", prompts_seen[0])
                 self.assertIn("人物姿态：", prompts_seen[1])
@@ -1631,6 +1678,93 @@ class RelayProviderMockTests(unittest.TestCase):
             # Blue hair & cream dress stay 100% opaque
             self.assertEqual(cut.getpixel((95, 65))[3], 255)
             self.assertEqual(cut.getpixel((100, 165))[3], 255)
+
+    def test_green_transmission_preserves_partial_coverage(self):
+        from astrbot_plugin_solis_wardrobe.core.collage import keyout_portrait_background_rgba
+        from PIL import Image, ImageDraw
+        im = Image.new("RGB", (300, 220), (0, 255, 0))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((40, 40, 250, 170), fill=(85, 195, 105))
+        draw.line((140, 40, 140, 170), fill=(32, 30, 54), width=5)
+        draw.rectangle((170, 80, 215, 130), fill=(0, 255, 0))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        with Image.open(io.BytesIO(keyout_portrait_background_rgba(buf.getvalue()))) as cut:
+            r, g, b, a = cut.getpixel((90, 90))
+            self.assertTrue(130 < a < 180)
+            self.assertLessEqual(g, max(r, b) + 2)
+            self.assertEqual(cut.getpixel((140, 100))[3], 255)
+            self.assertEqual(cut.getpixel((190, 100))[3], 0)
+            self.assertEqual(cut.getpixel((2, 2))[3], 0)
+
+    def test_live_local_queue_separates_wait_and_persists_samples(self):
+        from astrbot_plugin_solis_wardrobe.core import collage
+        async def exercise(service):
+            tid = service._start_task("recut", "test")
+            with collage._IMAGE_WORK_LOCK:
+                job = asyncio.create_task(service._denoise(tid, _sample_png(), "medium"))
+                for _ in range(100):
+                    if "去噪等待" in service.list_tasks()[0]["active_steps"]:
+                        break
+                    await asyncio.sleep(.01)
+                self.assertIn("等待本地处理", service.list_tasks()[0]["stage"])
+                await asyncio.sleep(.08)
+            await asyncio.wait_for(job, 5)
+            item = service.list_tasks()[0]
+            self.assertFalse(item["active_steps"])
+            self.assertGreaterEqual(item["timings_seconds"]["去噪等待"], .07)
+            elapsed, wait = service.storage.kv_get("denoise_samples_v1")["medium"][-1]
+            self.assertEqual(elapsed, item["timings_seconds"]["去噪"])
+            self.assertEqual(wait, item["timings_seconds"]["去噪等待"])
+        with tempfile.TemporaryDirectory() as td:
+            storage = WardrobeStorage(Path(td) / "w.db")
+            try:
+                asyncio.run(exercise(WardrobeService(storage, MediaStore(Path(td) / "m"))))
+            finally:
+                storage.close()
+
+    def test_shared_image_limit_resize_and_cancel(self):
+        from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenRequest, ImageGenResult
+
+        async def exercise(service):
+            started = []
+            release = asyncio.Event()
+
+            async def generate(provider, req):
+                started.append(req.prompt)
+                await release.wait()
+                return ImageGenResult(ok=True, image_bytes=b"ok")
+
+            async def resize(n):
+                service.storage.save_settings({"runtime": {"max_concurrency": n}})
+                await service.notify_image_limit_changed()
+                await asyncio.sleep(0)
+
+            with patch.object(RelayImageProvider, "generate", generate):
+                await resize(1)
+                jobs = [asyncio.create_task(service._generate_image_with_failover(
+                    role, ImageGenRequest(prompt=str(i))))
+                    for i, role in enumerate(("photo", "extract", "photo", "extract"))]
+                await asyncio.sleep(0)
+                self.assertEqual(started, ["0"])
+                await resize(2)
+                self.assertEqual(started, ["0", "1"])
+                await resize(1)
+                jobs[0].cancel()
+                jobs[3].cancel()
+                await asyncio.gather(jobs[0], jobs[3], return_exceptions=True)
+                self.assertEqual(started, ["0", "1"])
+                release.set()
+                await asyncio.wait_for(asyncio.gather(jobs[1], jobs[2]), 2)
+                self.assertEqual(started, ["0", "1", "2"])
+                self.assertEqual(service._images_running, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            storage = WardrobeStorage(Path(td) / "w.db")
+            try:
+                asyncio.run(exercise(WardrobeService(storage, MediaStore(Path(td) / "m"))))
+            finally:
+                storage.close()
 
     def test_multi_provider_photo_pool_failover_and_mask_preserve(self) -> None:
         from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenRequest, ImageGenResult
@@ -1861,13 +1995,74 @@ class RelayProviderMockTests(unittest.TestCase):
 
         # Smart backdrop selection considers outfit colors + persona hair/ref colors
         # Pink/purple outfit -> magenta/red penalized heavily -> selects green or blue
-        key1, spec1 = choose_optimal_chroma_screen({"pink", "purple"}, {"blue"}, "深蓝长发")
-        self.assertIn(key1, ("green", "red"))
+        key1, spec1 = choose_optimal_chroma_screen({"pink", "purple"}, {"blue"})
+        self.assertEqual(key1, "green")
         self.assertTrue(spec1)
-        # Green + blue + purple (like blue-haired girl in forest-green cardigan) -> prefers red!
-        key2, spec2 = choose_optimal_chroma_screen({"green", "white"}, {"blue"}, "深蓝色长发")
-        self.assertEqual(key2, "red")
-        self.assertIn("#FF0000", spec2)
+        # Blue hair with a green outfit: avoid both colors and red spill.
+        key2, spec2 = choose_optimal_chroma_screen({"green", "white"}, {"blue"})
+        self.assertEqual(key2, "magenta")
+        self.assertIn("#FF00FF", spec2)
+
+    def test_request_metadata_uses_provider_options_without_retry(self):
+        from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
+        provider = RelayImageProvider(ProviderConfig(protocol='openai_images', base_url='https://example.invalid',
+            model='image', api_key='mock', default_resolution='4K', default_quality='xhigh'))
+        request = ImageGenRequest(prompt='test', aspect_ratio='4:3')
+        with patch.object(provider, '_gen_openai_images', return_value=ImageGenResult(ok=True, image_bytes=_sample_png())) as gen:
+            result = asyncio.run(provider.generate(request))
+        gen.assert_awaited_once()
+        self.assertEqual(result.request_info['size'], '3312x2480')
+        self.assertEqual(result.request_info['quality'], 'xhigh')
+        request.resolution = '2K'
+        self.assertEqual(provider._image_options(request)[2], '2048x1536')
+
+    def test_repeat_layout_does_not_mirror_or_force_empty_scene(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = WardrobeStorage(root / 'w.db')
+            try:
+                svc = WardrobeService(storage, MediaStore(root / 'm'))
+                self.assertEqual(svc._vary_layout('left'), 'left')
+                self.assertIn(svc._vary_layout('left'), ('center','wrap','steps'))
+                self.assertEqual(svc._vary_layout(''), '')
+            finally:
+                storage.close()
+
+    def test_custom_scene_survives_unavailable_planner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = WardrobeStorage(root / "w.db")
+            try:
+                service = WardrobeService(storage, MediaStore(root / "m"))
+                service._recent_tryon_scenes.append("极地博物馆")
+                with patch.object(service, "_call_text_llm", return_value="invalid") as call:
+                    plan, tag, screen, layout = asyncio.run(service._plan_tryon_art_direction(
+                        {}, [], extra_note="极地博物馆"))
+                self.assertEqual(layout, "")
+                self.assertEqual(tag, "极地博物馆")
+                self.assertEqual(screen, "")
+                self.assertIn("用户指定场景", plan)
+                self.assertNotIn("最近已用过", call.await_args.args[0])
+            finally:
+                storage.close()
+
+    def test_tryon_empty_backing_and_no_scene_preference(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = WardrobeStorage(root / "w.db")
+            try:
+                service = WardrobeService(storage, MediaStore(root / "m"))
+                note = "只画人物，发后留空，禁止添加布景"
+                reply = json.dumps({"scene": "人物四周留白", "hair_backing": "", "screen": "blue"})
+                with patch.object(service, "_call_text_llm", return_value=reply) as call:
+                    plan, _, screen, layout = asyncio.run(service._plan_tryon_art_direction({}, [], extra_note=note))
+                call.assert_awaited_once()
+                self.assertIn(note, call.await_args.args[0])
+                self.assertEqual(layout, "")
+                self.assertEqual(plan, "局部置景：人物四周留白")
+                self.assertEqual(screen, "blue")
+            finally:
+                storage.close()
 
     def test_tryon_floating_diorama_and_poster_meta_single_vlm_call(self) -> None:
         from PIL import ImageDraw
@@ -1903,8 +2098,34 @@ class RelayProviderMockTests(unittest.TestCase):
                     from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
                     self.assertEqual(req.aspect_ratio, "4:3")
                     self.assertIn("华丽多层次局部主题置景", req.prompt)
+                    self.assertTrue(req.prompt.startswith("【构图优先】"))
+                    self.assertIn("微景浮岛", req.prompt)
+                    self.assertIn("四角全空", req.prompt)
                     self.assertIn("【本次专属置景与光影策划】", req.prompt)
                     self.assertIn("复古拱窗切面", req.prompt)
+                    screen = "#FF00FF" if text_plan_calls == 1 else "#0044FF"
+                    self.assertIn(screen, req.prompt)
+                    self.assertLess(req.prompt.index(screen), req.prompt.index("【前景与底色分离】"))
+                    self.assertIn("半透明材质仍是完整连续的前景", req.prompt)
+                    self.assertIn("尽量避开底色及其相近色", req.prompt)
+                    self.assertIn("【前后景关系】", req.prompt)
+                    self.assertIn("无常春藤的玻璃工坊与翠竹投影", req.prompt)
+                    self.assertIn("无景只画人物", req.prompt)
+                    self.assertIn("透出后方色彩与结构", req.prompt)
+                    self.assertIn("【发丝精绘】", req.prompt)
+                    self.assertIn("不照描参考图", req.prompt)
+                    self.assertIn("左右最外侧飞发至最低发梢", req.prompt)
+                    if text_plan_calls == 1:
+                        self.assertIn("空间构图·左高右低", req.prompt)
+                        self.assertEqual(req.references[-2].label, "套装单品拼图参考板")
+                        self.assertEqual(Image.open(io.BytesIO(req.references[-1].raw_bytes)).size, (640, 480))
+                        self.assertIn("发后实体置景：垂帘宽于两侧发梢", req.prompt)
+                    else:
+                        self.assertNotIn("空间构图·", req.prompt)
+                        self.assertEqual(req.references[-1].label, "套装单品拼图参考板")
+                        self.assertNotIn("发后实体置景：", req.prompt)
+                    self.assertIn("遮挡的手指不必露出", req.prompt)
+                    self.assertIn("悬空手掌", req.negative_prompt)
                     im = Image.new("RGB", (800, 600), (255, 0, 255))
                     dr = ImageDraw.Draw(im)
                     dr.rectangle([260, 60, 540, 540], fill=(245, 225, 215))
@@ -1916,9 +2137,18 @@ class RelayProviderMockTests(unittest.TestCase):
                     nonlocal vlm_calls, text_plan_calls
                     if not path:
                         text_plan_calls += 1
+                        self.assertIn("无常春藤的玻璃工坊与翠竹投影", prompt)
+                        self.assertIn("单品主色", prompt)
+                        self.assertIn("发丝后方的景物", prompt)
+                        self.assertIn("最低发梢", prompt)
+                        self.assertIn("透明物后景", prompt)
+                        self.assertIn("左右手分别在做什么", prompt)
                         return json.dumps(
                             {
                                 "tag": "复古拱窗切面",
+                                "screen": "magenta" if text_plan_calls == 1 else "blue",
+                                "layout": "left" if text_plan_calls == 1 else "none",
+                                "hair_backing": "垂帘宽于两侧发梢" if text_plan_calls == 1 else None,
                                 "scene": "半扇复古拱窗切面与午后斜光",
                                 "pose": "侧身倚窗回眸",
                                 "lighting": "通透斜射暖光",
@@ -1942,10 +2172,15 @@ class RelayProviderMockTests(unittest.TestCase):
 
                 service.astrbot_vision_callback = _fake_vlm
                 with patch.object(RelayImageProvider, "generate", _fake_gen):
-                    updated = asyncio.run(service.generate_tryon_for_outfit(target["id"]))
+                    updated = asyncio.run(service.generate_tryon_for_outfit(target["id"], extra_note="无常春藤的玻璃工坊与翠竹投影"))
 
                 self.assertEqual(text_plan_calls, 1)
                 self.assertEqual(vlm_calls, 1)
+                current = next(o for o in storage.list_outfits() if o["id"] == target["id"])
+                self.assertEqual(current["detail_boxes"]["face"], [0.42, 0.10, 0.58, 0.28])
+                saved = storage.find_photo_by_media(target["id"], updated["tryon_media_id"])
+                self.assertEqual(saved["extra"]["pixel_sizes"]["source"], [800, 600])
+                self.assertEqual(saved["extra"]["pixel_sizes"]["result"], [800, 600])
                 pm = updated.get("poster_meta") or {}
                 self.assertEqual(len(pm.get("theme_zh", "")), 5)
                 self.assertEqual(pm.get("theme_zh"), "云莓轻眠曲")
@@ -1955,6 +2190,41 @@ class RelayProviderMockTests(unittest.TestCase):
                 self.assertEqual(pm.get("accent_hex"), "#E8A0B0")
                 reloaded = storage.get_outfit(target["id"])
                 self.assertEqual(reloaded["poster_meta"], pm)
+                with patch.object(RelayImageProvider, "generate", _fake_gen):
+                    redraw = asyncio.run(service.generate_tryon_for_outfit(target["id"], extra_note="无常春藤的玻璃工坊与翠竹投影"))
+                self.assertEqual(redraw["poster_meta"], pm)
+                self.assertEqual(vlm_calls, 2)
+                self.assertEqual(text_plan_calls, 2)
+            finally:
+                storage.close()
+
+    def test_headshot_failure_and_single_request_compatibility(self):
+        from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = WardrobeStorage(root / "w.db")
+            service = WardrobeService(storage, MediaStore(root / "media"))
+            calls = []
+
+            async def fake(role, req):
+                calls.append(req.aspect_ratio)
+                if req.aspect_ratio == "1:1":
+                    return ImageGenResult(ok=False, error="headshot unavailable")
+                return ImageGenResult(ok=True, image_bytes=_sample_png())
+
+            try:
+                with patch.object(service, "_try_image_providers", fake):
+                    preview = asyncio.run(service.generate_profile_reference(
+                        reference_images=[(_sample_png(), "image/png")], save_to_profile=False))
+                    self.assertTrue(preview["warning"])
+                    self.assertTrue(service.media.exists(preview["media_id"]))
+                    self.assertEqual(storage.get_profile()["ref_media_ids"], [])
+                    self.assertCountEqual(calls, ["16:9", "1:1"])
+                    calls.clear()
+                    single = asyncio.run(service.generate_profile_reference(
+                        appearance_text="银发", include_headshot=False))
+                    self.assertEqual(calls, ["16:9"])
+                    self.assertFalse(single["warning"])
             finally:
                 storage.close()
 
@@ -1997,6 +2267,9 @@ class RelayProviderMockTests(unittest.TestCase):
 
                 async def _fake_gen(self_prov, req):
                     from astrbot_plugin_solis_wardrobe.providers.image_provider import ImageGenResult
+                    if req.aspect_ratio == "1:1":
+                        captured["head_refs"] = len(req.references)
+                        return ImageGenResult(ok=True, image_bytes=_sample_png((9, 11, 13)), ext="png", provider_label="mock-img")
                     captured["aspect_ratio"] = req.aspect_ratio
                     captured["ref_count"] = len(req.references)
                     captured["prompt"] = req.prompt
@@ -2011,6 +2284,9 @@ class RelayProviderMockTests(unittest.TestCase):
                     )
                 self.assertEqual(captured["aspect_ratio"], "16:9")
                 self.assertEqual(captured["ref_count"], 3)
+                self.assertEqual(captured["head_refs"], 3)
+                self.assertTrue(res["headshot_media_id"])
+                self.assertEqual(service._collect_profile_references(res["profile"])[1].raw_bytes, media.read_bytes(res["headshot_media_id"]))
                 self.assertIn("四视图", captured["prompt"])
                 self.assertIn("以图生四视图一致性约束", captured["prompt"])
                 self.assertNotIn("纯正二次元平涂", captured["prompt"])
@@ -2041,6 +2317,12 @@ class RelayProviderMockTests(unittest.TestCase):
                 self.assertEqual(captured["ref_count"], 1)
                 self.assertIn("以下为用户提示（最高优先级", captured["prompt"])
                 self.assertIn("右小腿外侧有蓝色星芒纹身", captured["prompt"])
+                self.assertEqual(captured["head_refs"], 1)
+                self.assertTrue(nd_res["headshot_media_id"])
+                saved = storage.save_profile({k:v for k,v in reloaded.items() if k != "headshots"})
+                self.assertEqual(saved["headshots"], reloaded["headshots"])
+                storage.save_profile({**saved, "ref_media_ids": [src_mid2]})
+                self.assertNotIn(res["headshot_media_id"], storage.referenced_media_ids())
             finally:
                 storage.close()
 
@@ -2384,6 +2666,79 @@ class RelayProviderMockTests(unittest.TestCase):
             finally:
                 storage.close()
 
+    def test_full_bleed_portrait_archives_original_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as td:
+            storage = WardrobeStorage(Path(td) / "w.db")
+            svc = WardrobeService(storage, MediaStore(Path(td) / "m"))
+            try:
+                install_starter_wardrobe(storage, svc.media)
+                outfit = storage.list_outfits()[0]
+                old = svc.media.save_bytes("tryon", _sample_png())
+                storage.update_outfit_media(outfit["id"], tryon_media_id=old)
+                image = Image.new("RGB", (320, 240))
+                for i in range(8):
+                    image.paste((30 + i * 27, 20 + i * 19, 10), (40*i, 0, 40*i+40, 240))
+                buf = io.BytesIO()
+                image.save(buf, "PNG")
+                result = types.SimpleNamespace(ok=True, image_bytes=buf.getvalue(), provider_label="test")
+                with patch.object(svc, "_plan_tryon_art_direction", return_value=("plan", "tag", "green", "")), \
+                     patch.object(svc, "_generate_image_with_failover", return_value=result) as generate:
+                    with self.assertRaisesRegex(ValueError, "原图已保存"):
+                        asyncio.run(svc.generate_tryon_for_outfit(outfit["id"]))
+                    generate.assert_awaited_once()
+                self.assertEqual(storage.get_outfit(outfit["id"])["tryon_media_id"], old)
+                photo = storage.list_photos(outfit_id=outfit["id"], mode="portrait")[0]
+                self.assertEqual(photo["media_id"], photo["target_media_id"])
+                self.assertTrue(photo["extra"]["cutout_warning"])
+                with self.assertRaisesRegex(ValueError, "不能直接"):
+                    storage.select_outfit_portrait(outfit["id"], photo["id"])
+                with self.assertRaisesRegex(ValueError, "停止抠图"):
+                    asyncio.run(svc.recut_portrait(photo["id"]))
+            finally:
+                storage.close()
+
+    def test_portrait_vision_overlaps_denoise(self):
+        with tempfile.TemporaryDirectory() as td:
+            storage = WardrobeStorage(Path(td) / "w.db")
+            svc = WardrobeService(storage, MediaStore(Path(td) / "m"))
+            try:
+                install_starter_wardrobe(storage, svc.media)
+                outfit = storage.list_outfits()[0]
+                storage.save_settings({"providers": {"vision": {"source": "astrbot", "astrbot_provider_id": "test"}}})
+                seen = []
+
+                async def run():
+                    started, release = asyncio.Event(), asyncio.Event()
+
+                    async def analyze(pid, prompt, path):
+                        with Image.open(path) as preview:
+                            seen.append((path, preview.size))
+                        started.set()
+                        await release.wait()
+                        return '{}'
+
+                    async def denoise(data, *args):
+                        await asyncio.wait_for(started.wait(), timeout=5)
+                        release.set()
+                        return data
+
+                    svc.astrbot_vision_callback = analyze
+                    buf = io.BytesIO()
+                    Image.new('RGBA', (1600, 1200), (100, 80, 150, 0)).save(buf, 'PNG')
+                    result = types.SimpleNamespace(ok=True, image_bytes=buf.getvalue(), provider_label='mock')
+                    with patch.object(svc, '_plan_tryon_art_direction', return_value=('plan', 'tag', 'green', '')), \
+                         patch.object(svc, '_generate_image_with_failover', return_value=result), \
+                         patch.object(svc, '_finish_portrait_pixels', denoise):
+                        await svc.generate_tryon_for_outfit(outfit['id'])
+
+                asyncio.run(run())
+                self.assertEqual(seen[0][1], (1280, 960))
+                self.assertFalse(Path(seen[0][0]).exists())
+                version = storage.list_photos(outfit_id=outfit['id'], mode='portrait')[0]
+                self.assertIn('视觉', version['extra']['timings_seconds'])
+            finally:
+                storage.close()
+
     def test_portrait_archived_to_gallery_and_switchable(self) -> None:
         """Regenerating a portrait archives both old and new versions into photos, and select_outfit_portrait switches them cleanly."""
         with tempfile.TemporaryDirectory() as td:
@@ -2410,33 +2765,39 @@ class RelayProviderMockTests(unittest.TestCase):
 
                 # Mock image gen + vision + text planner for generating a new portrait
                 new_img = _sample_png((200, 140, 180))
-                async def _fake_gen(role, req):
+                async def _fake_gen(role, req, **kwargs):
                     return types.SimpleNamespace(ok=True, image_bytes=new_img, provider_label="mock-cam", error="")
 
-                async def _fake_plan(o, lines, extra_note=""):
-                    return ("局部置景：雕花石栏", "雨夜石栏")
-
-                async def _fake_cut(mid, o):
-                    return (
-                        {"face": [0.3, 0.1, 0.7, 0.35]},
-                        {"theme_zh": "新版雨夜", "theme_en": "RAINY NIGHT", "keywords": ["RAIN"], "poster_style": "oriental_ink", "accent_hex": "#334466"},
-                    )
+                async def _fake_plan(o, lines, extra_note="", **kwargs):
+                    return ("局部置景：雕花石栏", "雨夜石栏", "green", "")
 
                 with patch.object(svc, "_generate_image_with_failover", _fake_gen), \
                      patch.object(svc, "_plan_tryon_art_direction", _fake_plan), \
-                     patch.object(svc, "_analyze_portrait_cut_and_poster", _fake_cut):
+                     patch.object(svc, "_call_vision", return_value='{"face":[0.2,0.1,0.4,0.3],"theme_en":"IGNORE","poster_style":"oriental_ink","accent_hex":"#5a6b7c"}') as analyze:
                     updated = asyncio.run(svc.generate_tryon_for_outfit(outfit["id"], extra_note="雨夜"))
 
                 new_mid = updated["tryon_media_id"]
                 self.assertNotEqual(new_mid, legacy_mid)
-                self.assertEqual(updated["poster_meta"]["theme_zh"], "新版雨夜")
+                analyze.assert_awaited_once()
+                prompt, analyzed_image = analyze.await_args.args
+                self.assertEqual(analyzed_image, media.read_bytes(new_mid))
+                for key in ("face", "attire", "lower", "poster_style", "accent_hex"):
+                    self.assertIn(key, prompt)
+                for key in ("theme_zh", "theme_en", "keywords"):
+                    self.assertNotIn(key, prompt)
+                self.assertEqual(updated["poster_meta"]["theme_zh"], "旧版星夜")
+                self.assertEqual(updated["poster_meta"]["theme_en"], "LEGACY NIGHT")
+                self.assertEqual(updated["poster_meta"]["poster_style"], "oriental_ink")
+                self.assertEqual(updated["poster_meta"]["accent_hex"], "#5A6B7C")
+                self.assertEqual(set(updated["detail_media_ids"]), {"face", "attire", "lower"})
 
                 portraits = storage.list_photos(outfit_id=outfit["id"], mode="portrait")
                 self.assertEqual(len(portraits), 2)
                 by_mid = {p["media_id"]: p for p in portraits}
                 self.assertIn(legacy_mid, by_mid)
                 self.assertIn(new_mid, by_mid)
-                self.assertEqual(by_mid[new_mid]["extra"]["poster_meta"]["theme_zh"], "新版雨夜")
+                self.assertEqual(by_mid[new_mid]["extra"]["poster_meta"], updated["poster_meta"])
+                self.assertEqual(by_mid[new_mid]["extra"]["detail_boxes"]["face"], [0.2, 0.1, 0.4, 0.3])
 
                 # Switch back to legacy portrait
                 switched = storage.select_outfit_portrait(outfit["id"], by_mid[legacy_mid]["id"])
@@ -2465,7 +2826,7 @@ class RelayProviderMockTests(unittest.TestCase):
         )
 
         # 1. '紫瞳' appearance text must never pick magenta screen
-        key, _ = choose_optimal_chroma_screen({"pink", "white"}, (), appearance_text="金发紫瞳少女")
+        key, _ = choose_optimal_chroma_screen({"pink", "white"}, {"purple"})
         self.assertEqual(key, "green")
 
         # 2. Even on a magenta screen, small dark-purple pupils inside the face must NOT be punched transparent

@@ -10,7 +10,13 @@ from urllib.parse import quote
 
 from astrbot.api.web import error_response, json_response, request, stream_response
 
-from ..core.collage import get_rembg_status, keyout_portrait_remote_async, prepare_rembg_model_async
+from ..core.collage import (
+    delete_rembg_model,
+    get_all_rembg_statuses,
+    get_rembg_status,
+    keyout_portrait_remote_async,
+    prepare_rembg_model_async,
+)
 from ..core.constants import (
     CARD_STYLES,
     CLIMATE_BANDS,
@@ -20,6 +26,7 @@ from ..core.constants import (
     GARMENT_SLOTS,
     IMAGE_ASPECTS,
     IMAGE_QUALITIES,
+    IMAGE_RESOLUTIONS,
     MAX_AUTHOR_NAME_LEN,
     PHOTO_MODES,
     POSTER_STYLES,
@@ -207,6 +214,7 @@ class WardrobeWebController:
                     "climate_bands": list(CLIMATE_BANDS),
                     "color_families": list(GARMENT_COLOR_FAMILIES),
                     "image_aspects": list(IMAGE_ASPECTS),
+                    "image_resolutions": list(IMAGE_RESOLUTIONS),
                     "image_qualities": list(IMAGE_QUALITIES),
                     "profile_art_styles": list(PROFILE_ART_STYLES),
                     "profile_art_style_defaults": {k: dict(v) for k, v in PROFILE_ART_STYLE_DEFAULTS.items()},
@@ -226,9 +234,10 @@ class WardrobeWebController:
                     "max_author_len": MAX_AUTHOR_NAME_LEN,
                     "font_status": check_cjk_font_status(),
                     "rembg_status": get_rembg_status(
-                        str(((svc.storage.get_settings().get("portrait_cutout") or {}).get("rembg_model")) or "isnet-anime"),
+                        str(((svc.storage.get_settings().get("portrait_cutout") or {}).get("rembg_model")) or "birefnet-general-lite"),
                         models_dir=svc.models_dir,
                     ),
+                    "rembg_statuses": get_all_rembg_statuses(models_dir=svc.models_dir),
                     "safety_defaults": {
                         "anchor_template": DEFAULT_SAFETY_ANCHOR_TEMPLATE,
                         "replacements": [dict(x) for x in DEFAULT_SAFETY_REPLACEMENTS],
@@ -238,6 +247,7 @@ class WardrobeWebController:
                         k: {
                             "label": v["label"],
                             "aspect_ratio": v["aspect_ratio"],
+                            "resolution": v.get("resolution", ""),
                             "quality": v.get("quality", ""),
                             "enabled": bool(v.get("enabled", True)),
                             "builtin": bool(v.get("builtin", False)),
@@ -533,6 +543,13 @@ class WardrobeWebController:
         if guard is not None:
             return guard
         st = self.plugin.service.storage
+        # Text edits in an older tab must not roll back a newly confirmed pair.
+        if payload.get("preserve_saved_refs") is True:
+            scope = str(payload.get("scope_key") or "default").strip()
+            current = st.get_profile(scope, resolve_active=False)
+            if current.get("scope_key") == scope:
+                payload = {**payload, "ref_media_ids": current["ref_media_ids"],
+                           "primary_ref_media_id": current["primary_ref_media_id"]}
         saved = st.save_profile(payload)
         if payload.get("activate"):
             st.set_active_profile_scope(saved["scope_key"])
@@ -643,6 +660,7 @@ class WardrobeWebController:
                 extra_note=str(payload.get("extra_note") or ""),
                 set_as_primary=bool(payload.get("set_as_primary", False)),
                 save_to_profile=bool(payload.get("save_to_profile", True)),
+                include_headshot=payload.get("include_headshot") is True,
             )
             return json_response({"ok": True, **res})
         except Exception as exc:
@@ -662,6 +680,11 @@ class WardrobeWebController:
             set_primary = bool(payload.get("set_as_primary", True))
             if not media_id or not svc.media.exists(media_id):
                 raise ValueError("未找到要加入的四视图图片资源。")
+            portrait = str(payload.get("headshot_media_id") or "").strip()
+            if portrait and (not portrait.startswith("refs/") or not svc.media.exists(portrait) or portrait == media_id):
+                raise ValueError("正面头肩图无效，请仅加入四视图。")
+            if req_scope != "default" and profile.get("scope_key") != req_scope:
+                return json_response({"ok": False, "error": "请先保存新角色档案，再收录参考图。"})
             refs = list(profile.get("ref_media_ids") or [])
             if replace_id and replace_id in refs:
                 refs = [media_id if x == replace_id else x for x in refs]
@@ -680,7 +703,7 @@ class WardrobeWebController:
                     "scope_key": profile.get("scope_key") or req_scope,
                     "ref_media_ids": deduped[:3],
                     "primary_ref_media_id": primary,
-                }
+                }, pair=(media_id, portrait),
             )
             return json_response({"ok": True, "profile": updated})
         except Exception as exc:
@@ -923,9 +946,13 @@ class WardrobeWebController:
         guard = self._guard()
         if guard is not None:
             return guard
-        items = self.plugin.service.list_tasks(limit=12)
+        svc = self.plugin.service
+        items = svc.list_tasks(limit=12)
         running = sum(1 for it in items if it.get("status") == "running")
-        return json_response({"ok": True, "running": running, "items": items})
+        payload: dict[str, Any] = {"ok": True, "running": running, "items": items, "denoise_samples": svc.denoise_samples}
+        if any(it.get("kind") == "rembg_setup" for it in items):
+            payload["rembg_statuses"] = get_all_rembg_statuses(models_dir=svc.models_dir)
+        return json_response(payload)
 
     async def api_tasks_clear(self):
         payload = await request.json(default={}) or {}
@@ -990,6 +1017,24 @@ class WardrobeWebController:
             return json_response({"ok": True, "outfit": updated})
         except Exception as exc:
             return json_response({"ok": False, "error": str(exc)})
+
+    async def api_portraits_recut(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        try:
+            result = await self.plugin.service.recut_portrait(
+                str(payload.get("photo_id") or "").strip(), allow_remote=payload.get("allow_remote") is True,
+            )
+            return json_response({"ok": True, **result})
+        except MemoryError as exc:
+            note = str(exc) if str(exc).startswith(("系统可用提交空间", "本机抠图进程")) else "内存不足，请释放内存后重试。"
+            return json_response({"ok": False, "error": note})
+        except ValueError as exc:
+            return json_response({"ok": False, "error": str(exc)})
+        except Exception:
+            return json_response({"ok": False, "error": "重新抠图失败，请检查抠图引擎与原图。旧版未被覆盖。"})
 
     async def api_outfits_select_portrait(self):
         payload = await request.json(default={}) or {}
@@ -1214,6 +1259,8 @@ class WardrobeWebController:
             return guard
         patch = payload.get("settings") if isinstance(payload.get("settings"), dict) else payload
         saved = self.plugin.service.storage.save_settings(patch)
+        if "max_concurrency" in (patch.get("runtime") or {}):
+            await self.plugin.service.notify_image_limit_changed()
         cap = int(((saved.get("runtime") or {}).get("max_photos")) or 500)
         self.plugin.service.storage.enforce_photo_cap(cap)
         self.plugin.solis_bridge.refresh_actions()
@@ -1260,34 +1307,74 @@ class WardrobeWebController:
         guard = self._guard(payload)
         if guard is not None:
             return guard
-        model_name = str(payload.get("rembg_model") or "isnet-anime").strip() or "isnet-anime"
-        if model_name not in ("isnet-anime", "u2net", "u2netp"):
-            model_name = "isnet-anime"
+        model_name = str(payload.get("rembg_model") or "birefnet-general-lite").strip() or "birefnet-general-lite"
+        if model_name != "birefnet-general-lite":
+            return error_response("本机仅支持 BiRefNet General Lite，请刷新设置页。", status_code=400)
         svc = self.plugin.service
+        for it in svc.list_tasks(limit=12):
+            if it.get("kind") == "rembg_setup" and it.get("status") == "running":
+                return json_response({
+                    "ok": True,
+                    "started": True,
+                    "already_running": True,
+                    "task_id": it.get("id") or "",
+                    "model_name": model_name,
+                })
         saved_cut = svc.storage.get_settings().get("portrait_cutout") or {}
         rembg_proxy = str(
             payload.get("rembg_proxy") if "rembg_proxy" in payload else (saved_cut.get("rembg_proxy") or "")
         ).strip()
+        rembg_source = str(
+            payload.get("rembg_source") if "rembg_source" in payload else (saved_cut.get("rembg_source") or "auto")
+        ).strip().lower() or "auto"
+        force_redownload = bool(payload.get("force_redownload", False))
         tid = svc._start_task("rembg_setup", f"配置本机 AI 抠图 · {model_name}", stage="检测依赖环境", progress=10)
-        try:
-            res = await prepare_rembg_model_async(
-                model_name,
-                models_dir=svc.models_dir,
-                proxy=rembg_proxy,
-                force_redownload=bool(payload.get("force_redownload", False)),
-                progress_cb=lambda pct, stg: svc._update_task(tid, progress=pct, stage=stg),
-            )
-            if res.get("ok"):
-                svc.storage.save_settings(
-                    {"portrait_cutout": {"mode": "rembg", "rembg_model": model_name, "rembg_proxy": rembg_proxy}}
+
+        async def _bg_prepare() -> None:
+            try:
+                res = await prepare_rembg_model_async(
+                    model_name,
+                    models_dir=svc.models_dir,
+                    proxy=rembg_proxy,
+                    source=rembg_source,
+                    force_redownload=force_redownload,
+                    progress_cb=lambda pct, stg: svc._update_task(tid, progress=pct, stage=stg),
                 )
-                svc._finish_task(tid, ok=True, stage="本机 AI 抠图已启用", detail=model_name)
-            else:
-                svc._finish_task(tid, ok=False, stage="配置未完成", error=str(res.get("error") or ""))
+                if res.get("ok"):
+                    svc.storage.save_settings(
+                        {
+                            "portrait_cutout": {
+                                "mode": "rembg",
+                                "rembg_model": model_name,
+                                "rembg_proxy": rembg_proxy,
+                                "rembg_source": rembg_source,
+                            }
+                        }
+                    )
+                    svc._finish_task(tid, ok=True, stage="本机 AI 抠图已启用", detail=model_name)
+                else:
+                    svc._finish_task(tid, ok=False, stage="配置未完成", error=str(res.get("error") or ""))
+            except Exception as exc:
+                svc._finish_task(tid, ok=False, stage="配置异常", error=str(exc))
+
+        asyncio.create_task(_bg_prepare())
+        return json_response({"ok": True, "started": True, "task_id": tid, "model_name": model_name})
+
+    async def api_settings_rembg_delete(self):
+        payload = await request.json(default={}) or {}
+        guard = self._guard(payload)
+        if guard is not None:
+            return guard
+        model_name = str(payload.get("rembg_model") or "birefnet-general-lite").strip() or "birefnet-general-lite"
+        if model_name != "birefnet-general-lite":
+            return error_response("本机仅支持 BiRefNet General Lite，请刷新设置页。", status_code=400)
+        svc = self.plugin.service
+        try:
+            res = delete_rembg_model(model_name, models_dir=svc.models_dir)
+            res["rembg_statuses"] = get_all_rembg_statuses(models_dir=svc.models_dir)
             return json_response(res)
         except Exception as exc:
-            svc._finish_task(tid, ok=False, stage="配置异常", error=str(exc))
-            return json_response({"ok": False, "error": str(exc)})
+            return json_response({"ok": False, "error": f"删除本地权重失败：{exc}"})
 
     async def api_settings_cutout_test(self):
         payload = await request.json(default={}) or {}
@@ -1398,6 +1485,7 @@ def register_wardrobe_web_apis(plugin: "SolisWardrobePlugin") -> None:
         (f"/{p}/outfits/poster-meta", ctrl.api_outfits_poster_meta, ["POST"], "更新画报主题文案与排版风格"),
         (f"/{p}/outfits/delete", ctrl.api_outfits_delete, ["POST"], "删除套装"),
         (f"/{p}/outfits/tryon", ctrl.api_outfits_tryon, ["POST"], "生成试穿定妆照"),
+        (f"/{p}/portraits/recut", ctrl.api_portraits_recut, ["POST"], "从保存的生图原图重新抠图"),
         (f"/{p}/outfits/select-portrait", ctrl.api_outfits_select_portrait, ["POST"], "切换套装历史立绘"),
         (f"/{p}/outfits/wear", ctrl.api_outfits_wear, ["POST"], "设为当前穿搭"),
         (f"/{p}/outfits/daily-generate", ctrl.api_outfits_daily_generate, ["POST"], "立即生成今日穿搭"),
@@ -1413,7 +1501,8 @@ def register_wardrobe_web_apis(plugin: "SolisWardrobePlugin") -> None:
         (f"/{p}/packs/import", ctrl.api_packs_import, ["POST"], "导入服装包压缩档"),
         (f"/{p}/settings/get", ctrl.api_settings_get, ["GET"], "读取工作台配置"),
         (f"/{p}/settings/save", ctrl.api_settings_save, ["POST"], "保存工作台配置"),
-        (f"/{p}/settings/rembg-prepare", ctrl.api_settings_rembg_prepare, ["POST"], "按需下载并启用本地 AI 去背模型"),
+        (f"/{p}/settings/rembg-prepare", ctrl.api_settings_rembg_prepare, ["POST"], "按需下载并启用本地 AI 抠图模型"),
+        (f"/{p}/settings/rembg-delete", ctrl.api_settings_rembg_delete, ["POST"], "删除本地缓存的 AI 抠图权重"),
         (f"/{p}/settings/cutout-test", ctrl.api_settings_cutout_test, ["POST"], "测试远程抠图服务连通性"),
         (f"/{p}/providers/test", ctrl.api_providers_test, ["POST"], "测试生图供应商连通性"),
         (f"/{p}/providers/models", ctrl.api_providers_models, ["POST"], "拉取中转供应商模型列表"),

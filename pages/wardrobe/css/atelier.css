@@ -998,6 +998,21 @@ textarea {
   object-fit: cover;
 }
 
+.ref-thumb-item.paired {
+  display: grid;
+  grid-template-columns: minmax(0, 16fr) minmax(0, 9fr);
+  width: min(100%, 264px);
+  gap: 3px;
+  padding-bottom: 22px;
+}
+
+.ref-thumb-item.paired img {
+  object-fit: contain;
+  min-width: 0;
+  min-height: 0;
+  cursor: zoom-in;
+}
+
 .ref-thumb-actions {
   position: absolute;
   inset: auto 0 0 0;
@@ -2057,23 +2072,32 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: center;
-  transform-origin: 50% 50%;
-  will-change: transform;
-  transform: translate3d(0%, 0%, 0) scale(1);
-  transition: transform 0.72s cubic-bezier(0.22, 1.12, 0.36, 1);
+  position: relative;
 }
 
-.portrait-figure-layer.focus-face .portrait-camera-rig {
-  transform: translate3d(0%, 46%, 0) scale(1.98);
+.hero-card-viewport.has-focus .portrait-figure-layer,
+.hero-card-viewport.has-focus .portrait-intro-wrap,
+.hero-card-viewport.has-focus .portrait-cine-sweep {
+  transform: none !important;
+  will-change: auto;
 }
 
-.portrait-figure-layer.focus-attire .portrait-camera-rig {
-  transform: translate3d(0%, 5%, 0) scale(1.68);
+.portrait-camera-rig .portrait-main-img.focus-original {
+  position: absolute;
+  max-height: none;
+  max-width: none;
+  animation: none;
+  transform: none;
+  will-change: auto;
+  filter: none;
 }
 
-.portrait-figure-layer.focus-lower .portrait-camera-rig {
-  transform: translate3d(0%, -44%, 0) scale(1.88);
-}
+.portrait-quality { margin: 10px 0; font-size: 12px; color: #e8dfd2; }
+.portrait-quality summary { cursor: pointer; padding: 6px 0; }
+.portrait-quality dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; }
+.portrait-quality dt { color: #c5bcae; }
+.portrait-quality dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.portrait-size-notice { font-size: 12px; color: #f5cb8e; margin: 6px 0 12px; }
 
 @keyframes portraitBreathe {
   0%, 100% {
@@ -2097,9 +2121,6 @@ textarea {
 @media (prefers-reduced-motion: reduce) {
   .portrait-main-img {
     animation: none;
-  }
-  .portrait-camera-rig {
-    transition: transform 0.25s ease;
   }
 }
 
@@ -2448,7 +2469,7 @@ button:disabled {
 .task-dock {
   position: fixed;
   right: 24px;
-  bottom: 24px;
+  bottom: 84px;
   z-index: 112;
   user-select: none;
   display: flex;
@@ -5378,6 +5399,48 @@ button:disabled {
   color: var(--ink-secondary);
 }
 
+/* ---- Global Image Skeleton Shimmer Loading State ---- */
+@keyframes swImgShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+img.sw-img-loading,
+img[data-media-id]:not(.sw-img-ready) {
+  color: transparent !important;
+  font-size: 0 !important;
+  background: linear-gradient(
+    110deg,
+    rgba(168, 152, 134, 0.14) 22%,
+    rgba(222, 204, 180, 0.34) 48%,
+    rgba(168, 152, 134, 0.14) 74%
+  );
+  background-size: 240% 100%;
+  animation: swImgShimmer 1.35s ease-in-out infinite;
+}
+
+img.sw-img-ready {
+  background: transparent;
+}
+
+img.sw-img-ready:not(.portrait-main-img) {
+  animation: none;
+}
+
+/* ---- Brief Intro Wait-for-Image State ---- */
+.poster-stage.stage-intro-brief.is-waiting-img .portrait-intro-wrap,
+.poster-stage.stage-intro-brief.is-waiting-img .poster-back-type,
+.poster-stage.stage-intro-brief.is-waiting-img .poster-meta-plaque,
+.poster-stage.stage-intro-brief.is-waiting-img .poster-face-vignette,
+.poster-stage.stage-intro-brief.is-waiting-img .detail-loupe-card {
+  opacity: 0;
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -5387,3 +5450,45 @@ button:disabled {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Group settings without removing inactive fields from the save form. */
+.policy-nav, .policy-grid, .portrait-tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.policy-nav {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 20px;
+}
+.policy-nav [aria-pressed="true"] { background: var(--ink-primary); color: var(--bg-canvas); }
+.policy-panel[hidden] { display: none; }
+.policy-panel .field-group { min-width: 0; }
+.portrait-tools .btn { color: #faf8f5; background: #ffffff15; border-color: #ffffff3d; }
+.portrait-tools .btn:hover { background: #ffffff28; }
+.portrait-note { font-size: 12px; line-height: 1.6; color: #d8cec1; margin: 8px 0 12px; }
+@media (max-width: 520px) {
+  .policy-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .policy-panel [style*="grid-template-columns"] { grid-template-columns: minmax(0, 1fr) !important; }
+}
+
+/* Portrait inspection uses the original-resolution media; previews never affect exports. */
+.lightbox-media-wrap[data-preview] { overflow:hidden; min-width:0; min-height:0; user-select:none; }
+.lightbox-media-wrap[data-preview] img { max-width:100%; max-height:min(100%, 82vh); flex-shrink:1; min-width:0; }
+.lightbox-media-wrap[data-preview="paper"] { background:linear-gradient(145deg,#faf7ef 12%,var(--preview-tone)); }
+.lightbox-media-wrap[data-preview="grid"] { background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0 / 24px 24px; }
+.lightbox-media-wrap[data-preview="white"] { background:#fff; }
+.lightbox-media-wrap[data-preview="gray"] { background:#414147; }
+.lightbox-media-wrap[data-preview="black"] { background:#000; }
+.lightbox-media-wrap.is-zoomed { touch-action:none; cursor:grab; }
+.lightbox-media-wrap.is-zoomed:active { cursor:grabbing; }
+.preview-controls { margin-bottom:14px; }
+.preview-controls div, .task-times { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:6px; }
+.preview-controls button { border:1px solid #ffffff38; border-radius:6px; padding:6px 8px; color:#eee; background:#ffffff0b; font-size:12px; cursor:pointer; touch-action:manipulation; user-select:none; }
+.preview-controls button[aria-pressed="true"], .preview-controls button:active { color:#211b16; background:#dfc097; }
+.preview-controls small { color:#c4b6a8; font-size:11px; }
+.task-times { font-size:11px; font-variant-numeric:tabular-nums; color:var(--ink-muted); margin:5px 0 0; column-gap:10px; }
+.task-times .live { color:var(--accent-bronze); font-weight:600; }
+@media(max-width:1180px) { .lightbox-stage:has([data-preview]) { grid-template-rows:46vh minmax(0, 1fr); height:88vh; } }

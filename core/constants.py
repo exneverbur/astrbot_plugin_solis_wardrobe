@@ -251,13 +251,22 @@ def sanitize_author_name(val: Any) -> str:
 
 IMAGE_ASPECTS: tuple[str, ...] = ("1:1", "2:3", "3:4", "4:3", "9:16", "16:9")
 
+IMAGE_RESOLUTIONS: tuple[dict[str, str], ...] = (
+    {"key": "", "label": "自动 / 默认"},
+    {"key": "1K", "label": "1K（标准）"},
+    {"key": "2K", "label": "2K（高清）"},
+    {"key": "4K", "label": "4K（超清）"},
+)
+
 IMAGE_QUALITIES: tuple[dict[str, str], ...] = (
-    {"key": "", "label": "自动 / 跟随供应商默认"},
-    {"key": "1K", "label": "标准画质（1K）"},
-    {"key": "2K", "label": "高清画质（2K）"},
-    {"key": "4K", "label": "超清画质（4K）"},
-    {"key": "standard", "label": "Standard（标准）"},
-    {"key": "hd", "label": "HD（高清）"},
+    {"key": "", "label": "自动 / 默认"},
+    {"key": "low", "label": "Low（快速）"},
+    {"key": "medium", "label": "Medium（均衡）"},
+    {"key": "high", "label": "High（高精）"},
+    {"key": "xhigh", "label": "XHigh（超高精）"},
+    {"key": "max", "label": "Max（极致）"},
+    {"key": "standard", "label": "Standard（旧版标准）"},
+    {"key": "hd", "label": "HD（旧版高清）"},
 )
 
 PHOTO_MODES: dict[str, dict[str, Any]] = {
@@ -343,11 +352,19 @@ def normalize_photo_presets(raw_presets: Any) -> dict[str, dict[str, Any]]:
                 item["system_prompt"] = sp
             ar = str(override.get("aspect_ratio") or base["aspect_ratio"]).strip()
             item["aspect_ratio"] = ar if ar in IMAGE_ASPECTS else str(base["aspect_ratio"])
-            item["quality"] = str(override.get("quality") or "").strip()
+            raw_res = str(override.get("resolution") or "").strip().upper()
+            raw_q = str(override.get("quality") or "").strip()
+            if not raw_res and raw_q.upper() in ("1K", "2K", "4K"):
+                raw_res = raw_q.upper()
+                raw_q = ""
+            item["resolution"] = raw_res if raw_res in ("1K", "2K", "4K") else ""
+            item["quality"] = raw_q
             item["enabled"] = bool(override.get("enabled", True))
             desc = str(override.get("action_description") or "").strip()
             if desc:
                 item["action_description"] = desc
+        else:
+            item["resolution"] = str(item.get("resolution") or "").strip()
         item["builtin"] = True
         out[key] = item
 
@@ -358,10 +375,16 @@ def normalize_photo_presets(raw_presets: Any) -> dict[str, dict[str, Any]]:
         if not clean_key or clean_key in out or clean_key.startswith("__"):
             continue
         ar = str(raw_val.get("aspect_ratio") or "3:4").strip()
+        raw_res = str(raw_val.get("resolution") or "").strip().upper()
+        raw_q = str(raw_val.get("quality") or "").strip()
+        if not raw_res and raw_q.upper() in ("1K", "2K", "4K"):
+            raw_res = raw_q.upper()
+            raw_q = ""
         out[clean_key] = {
             "label": str(raw_val.get("label") or clean_key).strip()[:24] or clean_key,
             "aspect_ratio": ar if ar in IMAGE_ASPECTS else "3:4",
-            "quality": str(raw_val.get("quality") or "").strip(),
+            "resolution": raw_res if raw_res in ("1K", "2K", "4K") else "",
+            "quality": raw_q,
             "enabled": bool(raw_val.get("enabled", True)),
             "builtin": False,
             "system_prompt": str(raw_val.get("system_prompt") or "").strip(),
@@ -382,6 +405,12 @@ DEFAULT_GARMENT_TEXT_PROMPT = (
 )
 
 DEFAULT_TRYON_PROMPT = (
+    "4:3 单人全身立绘，完整呈现发饰到鞋底。按角色参考还原五官、发型和体态，服装只取穿搭拼图，保留剪裁、纹样、配饰与鞋袜。"
+    "不画拼版、文字、水印或边框。"
+)
+
+# Settings may still contain the entire old default. Match it exactly, not edited copies.
+LEGACY_TRYON_PROMPT = (
     "生成一幅横版（4:3）高定时装插画 / 典藏角色全身立绘级「人物 + 华丽多层次局部主题置景」全身展示图：\n"
     "1. 【人物与服饰还原】：人物居中构图、姿态舒展富有电影剧照张力，严格保持人物参考图中的面容五官、发色发型、瞳色与画风一致，"
     "完整穿着穿搭拼图参考板中的全套服饰、配饰、袜饰与鞋履，剪裁、纹理与配色忠实还原；\n"
@@ -395,7 +424,7 @@ DEFAULT_TRYON_PROMPT = (
 
 TRYON_POSE_VARIATIONS: tuple[str, ...] = (
     "灵动倚靠局部场景元素的侧身回眸姿态，发丝与衣摆随微风轻扬，一手轻触肩侧发丝或手提随身小物，神情舒展有故事感。",
-    "轻盈落座于局部道具或台阶边缘、双腿自然错落展示鞋袜剪裁，身体微前倾望向镜头，神态松弛明媚。",
+    "轻盈落座于局部道具或台阶边缘，双掌分别撑在左右胯外侧座面，膝上留空，双腿自然错落展示鞋袜剪裁，身体微前倾望向镜头，神态松弛明媚。",
     "自然迈步前行的抓拍动态立绘姿，衣角与裙摆飘动呈现层次感，单手舒展保持平衡，完整呈现全身轮廓与鞋履。",
     "从容站立、微侧肩线回望镜头，单手轻提裙摆或轻扶衣领配饰，展现利落的时装画报气场与服饰细节。",
     "静谧文艺的微仰首或低眉姿态，指尖轻触身侧道具或自然垂落，衣袂线条流畅优雅。",
@@ -408,62 +437,62 @@ TRYON_SCENE_CONCEPTS: tuple[dict[str, Any], ...] = (
     {
         "key": "arch_window",
         "tags": ("vintage", "elegant", "formal", "lolita", "academy", "复古", "学院", "优雅", "礼服"),
-        "desc": "【复古雕花拱窗】半幅欧式雕花石砌拱形落地窗与暗纹丝绒窗帘一角，金色午后斜阳穿过格子窗棂在衣裙与复古拼花地板上投下菱形光斑，窗台陈设黄铜烛台、精装旧书与垂落常春藤枝蔓，华丽静谧。",
+        "desc": "【复古雕花拱窗】窗内庭院虚化，发后是垂至窗座的厚丝绒帘与雕花护墙板，烛台和旧书错落在窗边，午后菱形光斑落在弧形拼花地板上。",
     },
     {
         "key": "rainy_street",
         "tags": ("dark", "gothic", "casual", "street", "daily", "雨", "暗黑", "哥特", "日常", "街头"),
-        "desc": "【雨夜水边灯影】临水古旧石砌矮护栏与湿润青石台阶一角，雕花复古铸铁路灯透出暖金色晕光穿透细密斜织的雨丝，脚下浅浅水洼与河面泛起冷蓝与琥珀交错的倒影涟漪，散落濡湿落叶与微光水雾，冷暖双色轮廓光勾勒衣褶。",
+        "desc": "【雨夜水边灯影】弯折青石台阶托起独立弧顶候雨亭，发后暖光磨砂亭壁与无字画板相接。短檐下的铜灯照亮长椅与斜雨，阶外一弯浅水漾开蓝金倒影。",
     },
     {
         "key": "editorial_frame",
         "tags": ("commute", "minimal", "techwear", "modern", "通勤", "极简", "机能", "现代", "时尚"),
-        "desc": "【高定杂志装置】拉丝香槟金几何画框、半透明长虹玻璃屏风与斜切建筑光柱错落构成高定大片空间，地面投射利落修长的建筑斜影，空气中漂浮微细光尘，利落高级且层次饱满。",
+        "desc": "【高定杂志装置】发后是斜切石台上渐低的浮雕弧墙，长虹玻璃叠在香槟金曲面前，低台雕塑与几何斜影构成高定展厅一角。",
     },
     {
         "key": "seaside_rail",
         "tags": ("summer", "resort", "sweet", "fresh", "海", "度假", "夏日", "清新", "水手"),
-        "desc": "【暮色海岸栈道】做旧原木栈道与白色系绳护栏一角，脚边轻拍着泛着碎金与淡紫微光的浅海浪花，远景虚化出暮色橘粉与深蓝海平线光晕，海风吹起发丝与裙摆，飘散细碎水汽与逆光金边。",
+        "desc": "【暮色海岸栈道】发后小屋木门与百叶窗衔接垂帆，风把发丝吹向帆面。绳栏旁亮着航海灯，整片深蓝海水横贯短栈桥前沿并包住两侧，白色浪脊绕过木桩，暮色映在波面上。",
     },
     {
         "key": "cafe_corner",
         "tags": ("daily", "sweet", "date", "casual", "咖啡", "约会", "日常", "甜美", "法式"),
-        "desc": "【法式街角露台】欧洲街角露天咖啡馆的大理石圆桌、藤编雕花椅与深绿条纹遮阳篷一角，桌上陈设骨瓷茶具、折页外文报与玻璃花瓶浅色玫瑰，斑驳梧桐树影与暖阳柔和洒在身上。",
+        "desc": "【法式街角露台】条纹短篷下，发后雕花店门连着柔焦甜点橱窗，花箱玫瑰簇拥窗台，梧桐叶影斜落在藤椅、茶杯与扇形露台上。",
     },
     {
         "key": "oriental_courtyard",
         "tags": ("oriental", "chinese", "japanese", "hanfu", "中式", "东方", "和风", "古风", "国风"),
-        "desc": "【东方庭院一角】半幅雕花木窗棂与青瓦飞檐切面，斜伸数枝疏朗青竹与垂落纱幔，青石台阶边停着素雅油纸伞与微亮宫灯，清透月色与竹影交织，气韵清雅留白有度。",
+        "desc": "【东方庭院一角】折转青砖水榭上，发后山水绢屏与纸窗相接，竹叶和素纱在屏前轻动，灯笼暖影映入茶案边一弯浅池。",
     },
     {
         "key": "velvet_theater",
         "tags": ("gothic", "formal", "party", "dark", "哥特", "礼服", "暗黑", "晚宴", "宫廷"),
-        "desc": "【暗夜剧场帷幕】华丽复古歌剧院一角，厚重深色垂坠丝绒大幕由金色流苏束带半挽，配以雕花黑铁艺复古灯架、散落乐谱页与水晶吊灯微光，戏剧性侧逆聚光灯勾勒强烈立体轮廓与金粉光尘。",
+        "desc": "【暗夜剧场帷幕】弧形剧院包厢内，发后是垂地内幕，金流苏半挽外层丝绒。鎏金立柱旁壁灯微亮，聚光扫过座椅上的乐谱。",
     },
     {
         "key": "vinyl_music",
         "tags": ("street", "cool", "casual", "y2k", "街头", "潮酷", "音乐", "复古", "摇滚"),
-        "desc": "【黑胶音乐角落】复古木箱黑胶唱机、堆叠唱片封套、斜倚电吉他与金属音箱支架构成纵深角落，一缕细长冷青与品红低饱和霓虹光管勾勒酷飒边缘光，随性不羁。",
+        "desc": "【黑胶音乐角落】发后胡桃木高柜陈列色调柔和的唱片封套，唱机透明盖透见柜体，斜倚的电吉他与音箱沐在低饱和霓虹侧光中。",
     },
     {
         "key": "botanical_glass",
         "tags": ("fresh", "sweet", "spring", "mori", "森系", "田园", "清新", "春日", "植物"),
-        "desc": "【阳光玻璃花房】细瘦深绿复古金属温室拱架与半透玻璃天窗切面，错落垂挂蕨叶、白铃兰与藤编花篮，通透晨光穿过玻璃折射出柔和彩虹光斑与轻盈空气感。",
+        "desc": "【阳光玻璃花房】发后磨砂窗透出柔焦花木，与窗下阔叶和花架相接。蕨叶沿架垂下，晨光映亮弧形花台上的白铃兰和黄铜水壶。",
     },
     {
         "key": "urban_transit",
         "tags": ("academy", "daily", "street", "sport", "校园", "日系", "通勤", "运动", "青春"),
-        "desc": "【日系晴空站台】复古日系铁道站台一角，简洁金属站牌立柱、白色护栏与木质候车长椅，晴朗日光斜洒出明快蓝调阴影，风拂衣角与发丝充满青春电影剧照感。",
+        "desc": "【日系晴空站台】老车站短檐下，发后是蓝灰木板亭壁与无字风景画，候车长椅旁靠着旅行箱，日光在一截站台边沿投下清透蓝影。",
     },
     {
         "key": "cozy_window",
         "tags": ("home", "lounge", "pajama", "cozy", "居家", "睡衣", "慵懒", "针织"),
-        "desc": "【晨光原木飘窗】温润原木飘窗与轻薄半透白纱帘随风微拂，窗边铺着格纹针织盖毯、暖色陶瓷杯与翻开的画册，柔和暖白晨光穿过纱帘洒满全身，松弛治愈。",
+        "desc": "【晨光原木飘窗】发后是暖光百叶窗与木质窗座，轻纱在百叶窗前微动，格纹针织毯垂落一角，晨光照亮陶瓷杯与摊开的画册。",
     },
     {
         "key": "minimal_silhouette",
         "tags": ("minimal", "modern", "editorial", "fashion", "极简", "高定", "画报", "纯色"),
-        "desc": "【高定极简建筑光影】以利落斜切的哑光大理石立柱、几何光束与地面修长建筑投影构筑高级时装画报感，光线精准雕刻面料纹理与廓形，克制大气。",
+        "desc": "【高定极简建筑光影】发后是一片由高向低折转的哑光大理石曲面，细金属嵌条随轮廓收束，一道斜光切过面料，长影落在浅色台阶上。",
     },
 )
 

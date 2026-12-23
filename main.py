@@ -7,7 +7,7 @@ import base64
 import datetime
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable
 
 import aiohttp
 from astrbot.api import AstrBotConfig, logger
@@ -17,6 +17,7 @@ from astrbot.api.message_components import Image as MsgImage
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, StarTools
 
+from .core.card_styles import load_external_card_styles
 from .core.constants import PHOTO_MODES, is_changeable_location
 from .core.media import MediaStore
 from .core.solis_bridge import SolisBridge
@@ -109,6 +110,9 @@ class SolisWardrobePlugin(Star):
         self.plugin_dir = Path(__file__).resolve().parent
         self.data_dir = _resolve_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        styles_dir = self.data_dir / "card_styles"
+        styles_dir.mkdir(parents=True, exist_ok=True)
+        load_external_card_styles(styles_dir, logger=self.logger)
 
         self.storage = WardrobeStorage(self.data_dir / "wardrobe.db")
         self.media = MediaStore(self.data_dir / "media")
@@ -221,6 +225,7 @@ class SolisWardrobePlugin(Star):
         action_desc: str,
         fallback_note: str,
         image_path: str = "",
+        starting: bool = False,
     ) -> str:
         """Generate a natural in-character reply using AstrBot's configured LLM & persona when standalone."""
         umo = self._session_id(event)
@@ -251,11 +256,17 @@ class SolisWardrobePlugin(Star):
 
         persona_prompt = await self._read_astrbot_persona_prompt(event)
         user_msg = str(getattr(event, "message_str", "") or "").strip()
-        prompt = (
-            f"对方刚才对你发了指令/消息：{user_msg or action_desc}\n"
-            f"系统已替你完成以下动作：{action_desc}\n"
-            "请完全代入你的人设与日常说话口吻，自然简短地回应对方一句（1~2 句即可，像随手发照片或刚换好衣服时说的话，不要机械播报系统状态）。"
-        )
+        prompt = f"对方刚才对你发了指令/消息：{user_msg or action_desc}\n"
+        if starting:
+            prompt += (
+                f"你正准备{action_desc}，还没有拍完。用你平时的口吻，像聊天一样回应一句，让对方知道你这就去拍。"
+                "只输出一句简短的话，不要说照片已经拍好或发出，不要复述指令、描述系统流程或承诺具体时间。"
+            )
+        else:
+            prompt += (
+                f"系统已替你完成以下动作：{action_desc}\n"
+                "请完全代入你的人设与日常说话口吻，自然简短地回应对方一句（1~2 句即可，像随手发照片或刚换好衣服时说的话，不要机械播报系统状态）。"
+            )
         kwargs: dict[str, Any] = {"prompt": prompt}
         if persona_prompt:
             kwargs["system_prompt"] = persona_prompt
@@ -330,6 +341,42 @@ class SolisWardrobePlugin(Star):
 
     # ---------------- Shared Action Executors ----------------
 
+    async def _announce_photo_start(self, event: AstrMessageEvent, label: str) -> None:
+        """Send immediately: command results are only yielded after the image is ready."""
+        if self.solis_bridge.is_linked:
+            return
+        cfg = self.storage.get_settings().get("standalone_reply") or {}
+        if not cfg.get("enabled", True):
+            return
+        note = "好呀，等我一下，我这就拍～"
+        if cfg.get("use_llm", False):
+            try:
+                note = await asyncio.wait_for(
+                    self._generate_standalone_llm_reply(
+                        event, action_desc=f"拍摄「{label}」", fallback_note=note, starting=True,
+                    ), timeout=5,
+                )
+            except Exception as exc:
+                self.logger.warning(f"[{PLUGIN_NAME}] 开拍回复不可用，改用简短提示：{exc}")
+        try:
+            await asyncio.wait_for(event.send(MessageChain([Plain(note)])), timeout=5)
+        except Exception as exc:
+            self.logger.warning(f"[{PLUGIN_NAME}] 开拍提示发送失败，继续拍摄：{exc}")
+
+    async def _shoot_with_notice(
+        self, event: AstrMessageEvent, label: str, shoot: Awaitable[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Start generation immediately; a late announcement must never follow the photo."""
+        if not label:
+            return await shoot
+        notice = asyncio.create_task(self._announce_photo_start(event, label))
+        try:
+            return await shoot
+        finally:
+            if not notice.done():
+                notice.cancel()
+            await asyncio.gather(notice, return_exceptions=True)
+
     async def _exec_photo(
         self,
         event: AstrMessageEvent,
@@ -343,7 +390,9 @@ class SolisWardrobePlugin(Star):
         if require_target_img and not target_bytes and not intent:
             return False, "", "请附带或引用目标参考图片，或补充合影目标描述。"
         ctx_info = await self.solis_bridge.read_solis_context(sid)
-        rec = await self.service.generate_photo(
+        preset = self.service.get_photo_presets().get(mode)
+        mode_label = (preset or PHOTO_MODES.get(mode) or {}).get("label", "拍照")
+        shoot = self.service.generate_photo(
             mode=mode,
             intent=intent,
             session_id=sid,
@@ -351,8 +400,8 @@ class SolisWardrobePlugin(Star):
             location_text=str(ctx_info.get("location_text") or ""),
             target_image_bytes=target_bytes,
         )
-        presets = self.service.get_photo_presets()
-        mode_label = (presets.get(mode) or PHOTO_MODES.get(mode) or {}).get("label", "拍照")
+        label = mode_label if preset and preset.get("enabled", True) else ""
+        rec = await self._shoot_with_notice(event, label, shoot)
         outfit_name = rec.get("outfit_name") or "当前形象"
         return True, rec["file_path"], f"已完成{mode_label}拍摄（穿搭：{outfit_name}）。"
 
@@ -408,13 +457,14 @@ class SolisWardrobePlugin(Star):
         img_bytes = await _extract_target_image_bytes(event)
         if not img_bytes:
             return False, "", "请随消息附带或引用需要试穿的服装图片。"
-        res = await self.service.quick_try_image_and_decompose(
+        shoot = self.service.quick_try_image_and_decompose(
             img_bytes,
             scope_key="default",
             session_id=sid,
             location_text=place,
             intent=intent,
         )
+        res = await self._shoot_with_notice(event, "试穿照", shoot)
         photo = res.get("photo") or {}
         return True, str(photo.get("file_path") or ""), "已按来图即时换装出图；后台正在将该套服饰自动拆解为散件并存入衣橱。"
 

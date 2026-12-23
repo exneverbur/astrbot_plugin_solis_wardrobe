@@ -299,12 +299,34 @@ async function loadMediaDataUrl(mediaId, thumb = 0) {
 }
 
 let _lazyImgObserver = null;
+const _TRANSPARENT_PLACEHOLDER_SRC =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E";
+
+function _prepareImgLoadingState(img) {
+  if (!img) return;
+  if (!img.getAttribute("src")) {
+    img.src = _TRANSPARENT_PLACEHOLDER_SRC;
+  }
+  if (!img.classList.contains("sw-img-ready")) {
+    img.classList.add("sw-img-loading");
+  }
+}
+
+function _markImgReady(img) {
+  if (!img || !img.isConnected) return;
+  img.classList.remove("sw-img-loading");
+  img.classList.add("sw-img-ready");
+}
 
 function _hydrateMediaImg(img) {
   if (!img || !img.isConnected) return;
   const mid = img.getAttribute("data-media-id");
   if (!mid) return;
-  if (img.dataset.swLoadedMid === mid && img.src && img.src.startsWith("data:image/")) return;
+  if (img.dataset.swLoadedMid === mid && img.src && img.src.startsWith("data:image/") && img.src !== _TRANSPARENT_PLACEHOLDER_SRC) {
+    _markImgReady(img);
+    return;
+  }
+  _prepareImgLoadingState(img);
   const rawThumb = img.getAttribute("data-sw-thumb-px") ?? img.getAttribute("data-thumb") ?? "0";
   const thumb = Math.max(0, Number(rawThumb || 0));
   loadMediaDataUrl(mid, thumb).then((url) => {
@@ -319,6 +341,7 @@ function _hydrateMediaImg(img) {
           if (!img.isConnected || img.getAttribute("data-media-id") !== mid) return;
           loadMediaDataUrl(mid, 0).then((origUrl) => {
             if (origUrl && img.isConnected && img.getAttribute("data-media-id") === mid) {
+              img.addEventListener("load", () => _markImgReady(img), { once: true });
               img.src = origUrl;
             }
           });
@@ -326,7 +349,11 @@ function _hydrateMediaImg(img) {
         { once: true }
       );
     }
+    img.addEventListener("load", () => _markImgReady(img), { once: true });
     img.src = url;
+    if (img.complete && img.naturalWidth > 1) {
+      _markImgReady(img);
+    }
   });
 }
 
@@ -350,6 +377,7 @@ function bindLazyImages(root = document) {
   imgs.forEach((img) => {
     const mid = img.getAttribute("data-media-id");
     if (!mid) return;
+    _prepareImgLoadingState(img);
     const rawThumb = img.getAttribute("data-sw-thumb-px") ?? img.getAttribute("data-thumb") ?? "0";
     const thumb = Math.max(0, Number(rawThumb || 0));
     // Immediately apply if already in memory cache or IntersectionObserver is unavailable

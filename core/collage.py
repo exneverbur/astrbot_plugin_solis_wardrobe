@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import colorsys
 import functools
 import hashlib
 import io
 import os
+import subprocess
+import sys
+import threading
+import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -14,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from .constants import GARMENT_COLOR_FAMILIES, slot_map_from_defs
-from .media import MediaStore
+from .media import MAX_IMAGE_BYTES, MediaStore
 
 # Warm Atelier palette matching Lookbook frontend & neutral garment backgrounds
 CANVAS_BG = (250, 248, 245)       # #FAF8F5
@@ -509,48 +515,131 @@ def slice_portrait_sheet_bytes(sheet_bytes: bytes) -> dict[str, bytes]:
 def _edge_connected_bg_mask(cand_bool: np.ndarray) -> np.ndarray:
     """Return boolean mask of pixels in ``cand_bool`` connected (4-way) to image outer border."""
     h, w = cand_bool.shape
-    padded = np.zeros((h + 2, w + 2, 3), dtype=np.uint8)
-    padded[:, :, :] = 255
-    inner = np.where(cand_bool, np.uint8(255), np.uint8(0))
-    padded[1:-1, 1:-1, 0] = inner
-    padded[1:-1, 1:-1, 1] = inner
-    padded[1:-1, 1:-1, 2] = inner
-    img_mask = Image.fromarray(padded, mode="RGB")
-    ImageDraw.floodfill(img_mask, (0, 0), (0, 128, 0), thresh=10)
-    filled = np.asarray(img_mask)
-    return filled[1:-1, 1:-1, 1] == 128
+    # A connected outer ring seeds all four sides. Visit horizontal runs rather
+    # than allocating a Python tuple per background pixel on a 4K canvas.
+    stride = w + 4
+    pixels = bytearray((h + 4) * stride)
+    grid = np.frombuffer(pixels, dtype=np.uint8).reshape(h + 4, stride)
+    grid[1:-1, 1:-1] = 1
+    grid[2:-2, 2:-2] = cand_bool
+    pending = [stride + 1]
+    while pending:
+        seed = pending.pop()
+        if pixels[seed] != 1:
+            continue
+        left = pixels.rfind(b"\x00", seed - seed % stride, seed) + 1
+        right = pixels.find(b"\x00", seed)
+        pixels[left:right] = b"\x02" * (right - left)
+        for offset in (-stride, stride):
+            stop = right + offset
+            pos = pixels.find(b"\x01", left + offset, stop)
+            while pos >= 0:
+                pending.append(pos)
+                end = pixels.find(b"\x00", pos, stop)
+                if end < 0:
+                    break
+                pos = pixels.find(b"\x01", end + 1, stop)
+    return grid[2:-2, 2:-2] == 2
+
+
+def _dilate_square(values: np.ndarray, radius: int) -> np.ndarray:
+    """Separable max filter for binary masks and 8-bit edge contrast."""
+    result = values.copy()
+    for axis in (0, 1):
+        line = result.swapaxes(0, axis)
+        source = line.copy()
+        for offset in range(1, radius + 1):
+            np.maximum(line[offset:], source[:-offset], out=line[offset:])
+            np.maximum(line[:-offset], source[offset:], out=line[:-offset])
+    return result
 
 
 def _filter_small_connected_components(mask: np.ndarray, min_pixels: int) -> np.ndarray:
     """Drop isolated tiny connected regions (e.g. anime pupils, gems, earrings) from interior hole masks."""
     if min_pixels <= 1 or not np.any(mask):
         return mask
+    # Label horizontal runs, rather than materializing one Python tuple per pixel.
     h, w = mask.shape
-    ys, xs = np.nonzero(mask)
-    if len(ys) < min_pixels:
-        return np.zeros_like(mask, dtype=bool)
-    visited = np.zeros((h, w), dtype=bool)
-    kept = np.zeros((h, w), dtype=bool)
-    for start_y, start_x in zip(ys.tolist(), xs.tolist()):
-        if visited[start_y, start_x]:
-            continue
-        stack = [(start_y, start_x)]
-        visited[start_y, start_x] = True
-        comp: list[tuple[int, int]] = []
-        while stack:
-            cy, cx = stack.pop()
-            comp.append((cy, cx))
-            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and mask[ny, nx]:
-                    visited[ny, nx] = True
-                    stack.append((ny, nx))
-        if len(comp) >= min_pixels:
-            for cy, cx in comp:
-                kept[cy, cx] = True
-    return kept
+    stride = w + 2
+    grid = np.zeros((h + 2, stride), dtype=np.uint8)
+    grid[1:-1, 1:-1] = mask
+    pixels = bytearray(grid)
+    kept = bytearray(len(pixels))
+    cursor = 0
+    while (seed := pixels.find(b"\x01", cursor)) >= 0:
+        pending, runs, count = [seed], [], 0
+        cursor = seed + 1
+        while pending:
+            pos = pending.pop()
+            if not pixels[pos]:
+                continue
+            left = pixels.rfind(b"\x00", 0, pos) + 1
+            right = pixels.find(b"\x00", pos)
+            pixels[left:right] = bytes(right - left)
+            count += right - left
+            runs.append((left, right))
+            for offset in (-stride, stride):
+                end = right + offset
+                start = left + offset
+                while (neighbor := pixels.find(b"\x01", start, end)) >= 0:
+                    pending.append(neighbor)
+                    start = pixels.find(b"\x00", neighbor) + 1
+        if count >= min_pixels:
+            for left, right in runs:
+                kept[left:right] = b"\x01" * (right - left)
+    return np.frombuffer(kept, dtype=bool).reshape(grid.shape)[1:-1, 1:-1]
 
 
-_ORT_SESSION_CACHE: dict[str, Any] = {}
+# Work is dispatched via asyncio.to_thread. Keep the lock inside the worker so
+# cancelling a request cannot start a second allocation while the first runs.
+_IMAGE_WORK_LOCK = threading.RLock()
+# asyncio.to_thread copies the current task context. A nested call is timed once.
+image_work_observer = ContextVar("wardrobe_image_work", default=None)
+
+
+def _serial_image_work(fn):
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        observe = image_work_observer.get()
+        if not observe:
+            with _IMAGE_WORK_LOCK:
+                return fn(*args, **kwargs)
+        token = image_work_observer.set(None)
+        try:
+            if not _IMAGE_WORK_LOCK.acquire(blocking=False):
+                observe("waiting", time.monotonic())
+                _IMAGE_WORK_LOCK.acquire()
+            try:
+                observe("running", time.monotonic())
+                return fn(*args, **kwargs)
+            finally:
+                _IMAGE_WORK_LOCK.release()
+                observe("finished", time.monotonic())
+        finally:
+            image_work_observer.reset(token)
+    return run
+
+
+def _available_commit_mb() -> int | None:
+    """Windows commit headroom, not free physical RAM or the working set."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+            (name, ctypes.c_uint64) for name in (
+                "total_phys", "avail_phys", "total_page", "avail_page", "total_va", "avail_va", "extended",
+            )
+        ]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.avail_page // (1024 * 1024)
+    return None
+
+
 _PLUGIN_DATA_NAME = "astrbot_plugin_solis_wardrobe"
 
 
@@ -569,14 +658,16 @@ def _resolve_models_dir(models_dir: Path | str | None = None) -> Path:
 
 
 def get_rembg_status(
-    model_name: str = "isnet-anime",
+    model_name: str = "birefnet-general-lite",
     *,
     models_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Check whether lightweight ``onnxruntime`` and the selected ONNX weights are ready (never downloads)."""
     import importlib.util
 
-    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
+    clean_model = str(model_name or "birefnet-general-lite").strip() or "birefnet-general-lite"
+    if clean_model not in _REMBG_MODEL_URLS:
+        raise ValueError("仅支持 BiRefNet General Lite 本地权重")
     installed = importlib.util.find_spec("onnxruntime") is not None
     base_dir = _resolve_models_dir(models_dir)
     model_path = base_dir / f"{clean_model}.onnx"
@@ -589,40 +680,52 @@ def get_rembg_status(
     }
 
 
-def _get_ort_session(
-    model_name: str,
-    *,
-    models_dir: Path | str | None = None,
-) -> Any:
-    """Load and cache an ``onnxruntime.InferenceSession`` for the selected ONNX cutout model."""
-    import onnxruntime as ort  # type: ignore
+def get_all_rembg_statuses(*, models_dir: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    """Return readiness status and target file path for every supported local ONNX cutout model."""
+    return {name: get_rembg_status(name, models_dir=models_dir) for name in _REMBG_MODEL_URLS}
 
-    status = get_rembg_status(model_name, models_dir=models_dir)
-    model_path = Path(status["model_path"])
-    if not (model_path.is_file() and model_path.stat().st_size > 1024 * 1024):
-        raise FileNotFoundError(f"未找到本地 ONNX 模型权重：{model_path}")
-    cache_key = f"{status['model_name']}:{model_path}"
-    sess = _ORT_SESSION_CACHE.get(cache_key)
-    if sess is not None:
-        return sess
-    opts = ort.SessionOptions()
-    opts.log_severity_level = 3
-    sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
-    _ORT_SESSION_CACHE[cache_key] = sess
-    return sess
+
+def check_local_cutout_memory(*, validate_only: bool = False) -> None:
+    """Conservative low-commit guard before spending a generation call or starting ORT."""
+    available = _available_commit_mb()
+    # BiRefNet Lite peaked at ~6 GiB private commit on Windows. Reserve headroom.
+    required = 1024 if validate_only else 7680
+    if available is not None and available < required:
+        raise MemoryError(f"系统可用提交空间仅 {available} MiB（至少需要 {required} MiB），已暂停本机抠图。请释放内存后重试。")
+
+
+@_serial_image_work
+def _run_ort_worker(model_path: Path, pixels: bytes = b"") -> bytes:
+    """One invocation per inference or model check. Never load ORT in AstrBot."""
+    check_local_cutout_memory(validate_only=not pixels)
+    worker = Path(__file__).with_name("_ort_worker.py")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(worker), str(model_path)], input=pixels,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+    )
+    if proc.returncode:
+        message = proc.stderr.decode("utf-8", errors="replace")[-800:]
+        if proc.returncode in (137, -9, 0xC0000017, 0xC000012D) or any(
+            word in message.lower() for word in ("memoryerror", "bad_alloc", "out of memory", "allocate memory", "1455")
+        ):
+            raise MemoryError("本机抠图进程内存不足，请释放内存后重试。")
+        raise RuntimeError(f"本机推理进程异常退出 ({proc.returncode})：{message}")
+    if pixels and len(proc.stdout) != 1024 * 1024:
+        raise RuntimeError("本机模型未返回有效蒙版。")
+    return proc.stdout
 
 
 _REMBG_MODEL_URLS: dict[str, str] = {
-    "isnet-anime": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx",
-    "u2net": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
-    "u2netp": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+    "birefnet-general-lite": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
 }
 
-_GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
-    "https://gh-proxy.com/",
-    "https://ghfast.top/",
-    "https://mirror.ghproxy.com/",
-)
+_REMBG_DOWNLOAD_SOURCES: dict[str, tuple[str, str]] = {
+    "gh_ddlc": ("国内镜像 (gh.ddlc.top)", "https://gh.ddlc.top/"),
+    "ghproxy_net": ("国内镜像 (ghproxy.net)", "https://ghproxy.net/"),
+    "gh_proxy_com": ("国内镜像 (gh-proxy.com)", "https://gh-proxy.com/"),
+}
 
 
 async def _download_rembg_weights_async(
@@ -630,11 +733,15 @@ async def _download_rembg_weights_async(
     model_path: Path,
     *,
     proxy: str = "",
+    source: str = "auto",
     progress_cb: Any = None,
 ) -> None:
-    """Stream-download ONNX weights asynchronously via aiohttp with proxy/mirror fallback and atomic rename."""
+    """Stream-download ONNX weights asynchronously with IPv4 connector, system-proxy detection, and HTTP Range resume."""
+    import asyncio
     import os
-    import uuid
+    import re
+    import socket
+    import urllib.request
     import aiohttp
 
     base_url = _REMBG_MODEL_URLS.get(model_name)
@@ -642,61 +749,140 @@ async def _download_rembg_weights_async(
         return
     model_path.parent.mkdir(parents=True, exist_ok=True)
     proxy_clean = str(proxy or "").strip()
+    if not proxy_clean:
+        sys_proxies = urllib.request.getproxies()
+        proxy_clean = str(sys_proxies.get("https") or sys_proxies.get("http") or "").strip()
 
+    clean_source = str(source or "auto").strip().lower() or "auto"
     candidates: list[tuple[str, str, str]] = []
-    if proxy_clean:
-        candidates.append(("代理直连 GitHub", base_url, proxy_clean))
-    candidates.append(("直连 GitHub", base_url, ""))
-    for prefix in _GITHUB_MIRROR_PREFIXES:
-        candidates.append((f"国内镜像 ({prefix.split('/')[2]})", f"{prefix}{base_url}", ""))
+    if clean_source == "direct":
+        if proxy_clean:
+            candidates.append(("代理直连 GitHub", base_url, proxy_clean))
+        else:
+            candidates.append(("直连 GitHub", base_url, ""))
+    elif clean_source in _REMBG_DOWNLOAD_SOURCES:
+        label, prefix = _REMBG_DOWNLOAD_SOURCES[clean_source]
+        candidates.append((label, f"{prefix}{base_url}", proxy_clean))
+    else:
+        if proxy_clean:
+            candidates.append(("代理直连 GitHub", base_url, proxy_clean))
+        candidates.append(("直连 GitHub", base_url, ""))
+        for label, prefix in _REMBG_DOWNLOAD_SOURCES.values():
+            candidates.append((label, f"{prefix}{base_url}", ""))
 
+    part_path = model_path.parent / f".{model_name}.part"
     errors: list[str] = []
-    timeout = aiohttp.ClientTimeout(total=600, sock_connect=25, sock_read=45)
-    headers = {"User-Agent": "SOLIS-Wardrobe/1.2"}
+    # total=None: never cap total download duration; sock_read=45 detects stalled TCP streams quickly and resumes via Range
+    timeout = aiohttp.ClientTimeout(total=None, connect=20, sock_connect=20, sock_read=45)
+    base_headers = {"User-Agent": "SOLIS-Wardrobe/1.2"}
+    connector = aiohttp.TCPConnector(family=socket.AF_INET)
+    expected_total = 0
 
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=base_headers, connector=connector, trust_env=True) as session:
         for label, url, use_proxy in candidates:
-            tmp_path = model_path.parent / f".{model_name}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                if callable(progress_cb):
-                    progress_cb(55, f"尝试通过 {label} 下载 {model_name}.onnx")
-                async with session.get(url, proxy=use_proxy or None) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"HTTP {resp.status}")
-                    total = int(resp.headers.get("Content-Length") or 0)
-                    downloaded = 0
-                    last_pct = 55
-                    with tmp_path.open("wb") as fh:
-                        async for chunk in resp.content.iter_chunked(256 * 1024):
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            if total > 0 and callable(progress_cb):
-                                pct = min(92, 55 + int((downloaded / total) * 37))
-                                if pct > last_pct:
-                                    last_pct = pct
-                                    mb_done = downloaded / (1024 * 1024)
-                                    mb_tot = total / (1024 * 1024)
-                                    progress_cb(pct, f"正在下载 {model_name}.onnx（{mb_done:.1f} / {mb_tot:.1f} MB）")
-                if downloaded < 1024 * 1024:
-                    raise RuntimeError(f"下载文件体积异常（仅 {downloaded} 字节）")
-                os.replace(tmp_path, model_path)
-                return
-            except Exception as exc:
-                errors.append(f"{label}: {exc}")
+            max_resumes = 8
+            for attempt in range(max_resumes):
+                existing = part_path.stat().st_size if part_path.is_file() else 0
+                if expected_total > 0 and existing >= expected_total:
+                    os.replace(part_path, model_path)
+                    return
                 try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    req_headers: dict[str, str] = {}
+                    if existing > 0:
+                        req_headers["Range"] = f"bytes={existing}-"
+                    if callable(progress_cb):
+                        if existing > 0 and expected_total > 0:
+                            pct = min(92, 55 + int((existing / expected_total) * 37))
+                            progress_cb(
+                                pct,
+                                f"断点续传 ({label})：{existing / (1024 * 1024):.1f} / {expected_total / (1024 * 1024):.1f} MB",
+                            )
+                        else:
+                            progress_cb(55, f"尝试通过 {label} 下载 {model_name}.onnx")
+                    req_kwargs: dict[str, Any] = {"allow_redirects": True, "headers": req_headers}
+                    if use_proxy:
+                        req_kwargs["proxy"] = use_proxy
+                    async with session.get(url, **req_kwargs) as resp:
+                        if resp.status == 416 and existing > 1024 * 1024:
+                            os.replace(part_path, model_path)
+                            return
+                        if resp.status >= 400:
+                            raise RuntimeError(f"HTTP {resp.status}")
+
+                        if resp.status == 206 and existing > 0:
+                            mode = "ab"
+                            downloaded = existing
+                            cr = resp.headers.get("Content-Range") or ""
+                            m_cr = re.search(r"/(\d+)$", cr)
+                            if m_cr:
+                                expected_total = int(m_cr.group(1))
+                            elif not expected_total:
+                                cl = int(resp.headers.get("Content-Length") or 0)
+                                expected_total = existing + cl if cl > 0 else 0
+                        else:
+                            mode = "wb"
+                            downloaded = 0
+                            cl = int(resp.headers.get("Content-Length") or 0)
+                            if cl > 0:
+                                expected_total = cl
+
+                        last_reported_bytes = downloaded
+                        got_new_bytes = 0
+                        with part_path.open(mode) as fh:
+                            async for chunk in resp.content.iter_chunked(128 * 1024):
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                got_new_bytes += len(chunk)
+                                if callable(progress_cb) and (
+                                    downloaded - last_reported_bytes >= 512 * 1024
+                                    or (expected_total > 0 and downloaded >= expected_total)
+                                ):
+                                    last_reported_bytes = downloaded
+                                    mb_done = downloaded / (1024 * 1024)
+                                    if expected_total > 0:
+                                        pct = min(92, 55 + int((downloaded / expected_total) * 37))
+                                        mb_tot = expected_total / (1024 * 1024)
+                                        progress_cb(pct, f"正在下载 {model_name}.onnx（{mb_done:.1f} / {mb_tot:.1f} MB）")
+                                    else:
+                                        progress_cb(70, f"正在下载 {model_name}.onnx（已下载 {mb_done:.1f} MB）")
+
+                    if expected_total > 0 and downloaded < expected_total:
+                        # Stream ended early; loop to resume from current offset
+                        if got_new_bytes == 0:
+                            raise RuntimeError(f"流提前结束（{downloaded}/{expected_total} 字节）")
+                        await asyncio.sleep(1.0)
+                        continue
+                    if downloaded < 1024 * 1024:
+                        part_path.unlink(missing_ok=True)
+                        raise RuntimeError(f"下载文件体积异常（仅 {downloaded} 字节）")
+                    os.replace(part_path, model_path)
+                    return
+                except Exception as exc:
+                    cur_size = part_path.stat().st_size if part_path.is_file() else 0
+                    # If we made progress on this attempt, keep resuming on the same mirror; otherwise switch mirror
+                    if cur_size > existing and attempt + 1 < max_resumes:
+                        if callable(progress_cb):
+                            mb_done = cur_size / (1024 * 1024)
+                            mb_tot_s = f" / {expected_total / (1024 * 1024):.1f}" if expected_total > 0 else ""
+                            progress_cb(
+                                min(92, 55 + int((cur_size / expected_total) * 37)) if expected_total > 0 else 65,
+                                f"连接抖动，2 秒后自动断点续传（{mb_done:.1f}{mb_tot_s} MB）…",
+                            )
+                        await asyncio.sleep(2.0)
+                        continue
+                    errors.append(f"{label}: {exc}")
+                    break
     raise RuntimeError("所有下载线路均失败（" + "；".join(errors[:3]) + "）")
 
 
 async def prepare_rembg_model_async(
-    model_name: str = "isnet-anime",
+    model_name: str = "birefnet-general-lite",
     *,
     models_dir: Path | str | None = None,
     proxy: str = "",
+    source: str = "auto",
     force_redownload: bool = False,
     progress_cb: Any = None,
 ) -> dict[str, Any]:
@@ -713,7 +899,7 @@ async def prepare_rembg_model_async(
             except Exception:
                 pass
 
-    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
+    clean_model = str(model_name or "birefnet-general-lite").strip() or "birefnet-general-lite"
     proxy_clean = str(proxy or "").strip()
     status = get_rembg_status(clean_model, models_dir=models_dir)
     installed_now = False
@@ -764,11 +950,10 @@ async def prepare_rembg_model_async(
 
     model_path = Path(status["model_path"])
     if force_redownload or not (model_path.is_file() and model_path.stat().st_size > 1024 * 1024):
-        _ORT_SESSION_CACHE.pop(f"{clean_model}:{model_path}", None)
         _report(52, f"准备下载 {clean_model}.onnx 权重文件")
         try:
             await _download_rembg_weights_async(
-                clean_model, model_path, proxy=proxy_clean, progress_cb=_report
+                clean_model, model_path, proxy=proxy_clean, source=source, progress_cb=_report
             )
         except Exception as exc:
             updated = get_rembg_status(clean_model, models_dir=models_dir)
@@ -781,7 +966,7 @@ async def prepare_rembg_model_async(
     _report(94, f"正在加载并校验 {clean_model} 推理会话")
     try:
         importlib.invalidate_caches()
-        await asyncio.to_thread(_get_ort_session, clean_model, models_dir=models_dir)
+        await asyncio.to_thread(_run_ort_worker, model_path)
         updated = get_rembg_status(clean_model, models_dir=models_dir)
         _report(100, "本机 AI 抠图已就绪")
         return {**updated, "ok": True, "installed_now": installed_now}
@@ -790,196 +975,366 @@ async def prepare_rembg_model_async(
         return {**updated, "ok": False, "error": f"初始化本机 AI 抠图模型失败：{exc}"}
 
 
+def delete_rembg_model(
+    model_name: str = "birefnet-general-lite",
+    *,
+    models_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Delete a locally cached ONNX cutout weight file."""
+    clean_model = str(model_name or "birefnet-general-lite").strip() or "birefnet-general-lite"
+    status = get_rembg_status(clean_model, models_dir=models_dir)
+    model_path = Path(status["model_path"])
+    deleted = False
+    if model_path.is_file():
+        model_path.unlink(missing_ok=True)
+        deleted = True
+    updated = get_rembg_status(clean_model, models_dir=models_dir)
+    return {**updated, "ok": True, "deleted": deleted}
+
+
+@_serial_image_work
 def keyout_portrait_with_rembg(
     image_bytes: bytes,
     *,
-    model_name: str = "isnet-anime",
+    model_name: str = "birefnet-general-lite",
     models_dir: Path | str | None = None,
+    decontaminate_edges: bool = True,
 ) -> bytes:
-    """Lightweight pure-onnxruntime semantic cutout (isnet-anime / u2net / u2netp) without heavy rembg deps."""
-    clean_model = str(model_name or "isnet-anime").strip() or "isnet-anime"
-    sess = _get_ort_session(clean_model, models_dir=models_dir)
-    input_name = sess.get_inputs()[0].name
+    """Run BiRefNet Lite locally without importing rembg."""
+    clean_model = str(model_name or "birefnet-general-lite").strip() or "birefnet-general-lite"
+    status = get_rembg_status(clean_model, models_dir=models_dir)
+    if not status["model_ready"]:
+        raise FileNotFoundError("本机 AI 权重或推理环境未就绪。")
 
     with Image.open(io.BytesIO(image_bytes)) as raw:
         rgb_img = raw.convert("RGB")
         orig_w, orig_h = rgb_img.size
 
-        if clean_model == "isnet-anime":
-            target_size = (1024, 1024)
-            resized = rgb_img.resize(target_size, Image.Resampling.BILINEAR)
-            arr = np.asarray(resized, dtype=np.float32) / 255.0
-            arr = (arr - 0.5) / 1.0
-        else:
-            target_size = (320, 320)
-            resized = rgb_img.resize(target_size, Image.Resampling.LANCZOS)
-            arr = np.asarray(resized, dtype=np.float32)
-            mx = float(np.max(arr))
-            if mx > 1e-6:
-                arr = arr / mx
-            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-            arr = (arr - mean) / std
-
-        tensor = np.transpose(arr, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
-        ort_outs = sess.run(None, {input_name: tensor})
-        pred = np.asarray(ort_outs[0], dtype=np.float32)
-        while pred.ndim > 2:
-            pred = pred[0]
-        p_min = float(pred.min())
-        p_max = float(pred.max())
-        norm = (pred - p_min) / max(p_max - p_min, 1e-6)
-        mask_img = Image.fromarray((np.clip(norm, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L")
+        target_size = (1024, 1024)
+        resized = rgb_img.resize(target_size, Image.Resampling.BILINEAR)
+        mask = _run_ort_worker(Path(status["model_path"]), resized.tobytes())
+        mask_img = Image.frombytes("L", target_size, mask)
         mask_full = mask_img.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
 
-        rgba = rgb_img.convert("RGBA")
-        rgba.putalpha(mask_full)
+        out_arr = np.asarray(rgb_img.convert("RGBA"), dtype=np.uint8).copy()
+        alpha_u8 = np.asarray(mask_full, dtype=np.uint8).copy()
+        alpha_u8[alpha_u8 < 8] = 0
+
+        # Foreground color decontamination: mathematically subtract backdrop tint from semi-transparent edge pixels
+        if decontaminate_edges:
+            rgb_f = out_arr[:, :, :3]
+            border = np.concatenate(
+                [
+                    rgb_f[:2, :, :].reshape(-1, 3),
+                    rgb_f[-2:, :, :].reshape(-1, 3),
+                    rgb_f[:, :2, :].reshape(-1, 3),
+                    rgb_f[:, -2:, :].reshape(-1, 3),
+                ],
+                axis=0,
+            )
+            bg_rgb = np.median(border, axis=0).astype(np.float32)
+            edge = (alpha_u8 > 8) & (alpha_u8 < 245)
+            if np.any(edge):
+                a = np.maximum(alpha_u8[edge].astype(np.float32) / 255.0, 0.22)[:, np.newaxis]
+                unmixed = (rgb_f[edge] - (1.0 - a) * bg_rgb[np.newaxis, :]) / a
+                out_arr[edge, :3] = np.clip(unmixed, 0.0, 255.0).astype(np.uint8)
+
+        out_arr[:, :, 3] = alpha_u8
         buf = io.BytesIO()
-        rgba.save(buf, format="PNG", optimize=True)
+        Image.fromarray(out_arr, mode="RGBA").save(buf, format="PNG", optimize=True)
         return buf.getvalue()
 
 
 def merge_ai_person_mask_with_chroma(raw_image_bytes: bytes, ai_rgba_bytes: bytes) -> bytes:
-    """Fuse AI person alpha (protects eyes/hair/attire 100%) with chroma-key cutout (preserves local themed scenery).
+    return keyout_portrait_background_rgba(raw_image_bytes, ai_rgba_bytes=ai_rgba_bytes)
 
-    Outside the AI person silhouette, residual pure-chroma screen pockets (e.g. tiny gaps between leaves,
-    window mullions, or flower pots) are aggressively cleared without risking any part of the character.
-    """
-    chroma_bytes = keyout_portrait_background_rgba(raw_image_bytes)
-    with Image.open(io.BytesIO(raw_image_bytes)) as raw_img, \
-         Image.open(io.BytesIO(chroma_bytes)) as ch_img, \
-         Image.open(io.BytesIO(ai_rgba_bytes)) as ai_img:
-        raw_rgba = raw_img.convert("RGBA")
-        ch_rgba = ch_img.convert("RGBA")
-        if ai_img.size != ch_rgba.size:
-            ai_rgba = ai_img.convert("RGBA").resize(ch_rgba.size, Image.Resampling.LANCZOS)
-        else:
-            ai_rgba = ai_img.convert("RGBA")
-        if raw_rgba.size != ch_rgba.size:
-            raw_rgba = raw_rgba.resize(ch_rgba.size, Image.Resampling.LANCZOS)
 
-        raw_arr = np.asarray(raw_rgba, dtype=np.uint8)
-        ch_arr = np.asarray(ch_rgba, dtype=np.uint8).copy()
-        ai_alpha = np.asarray(ai_rgba, dtype=np.uint8)[:, :, 3]
+def merge_ai_person_mask_with_neutral_backdrop(raw_image_bytes: bytes, ai_rgba_bytes: bytes) -> bytes:
+    return keyout_portrait_background_rgba(raw_image_bytes, ai_rgba_bytes=ai_rgba_bytes)
 
-        # Detect border chroma screen color from raw image so we can clean tiny scenery gaps outside AI person
-        rgb = raw_arr[:, :, :3].astype(np.float32)
-        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-        border = np.concatenate(
-            [
-                rgb[:2, :, :].reshape(-1, 3),
-                rgb[-2:, :, :].reshape(-1, 3),
-                rgb[:, :2, :].reshape(-1, 3),
-                rgb[:, -2:, :].reshape(-1, 3),
-            ],
-            axis=0,
-        )
-        r0, g0, b0 = np.median(border, axis=0)
-        chroma_mode = "neutral"
-        if g0 - max(r0, b0) > 36.0:
-            chroma_mode = "green"
-        elif min(r0, b0) - g0 > 36.0:
-            chroma_mode = "magenta"
-        elif r0 - max(g0, b0) > 36.0:
-            chroma_mode = "red"
-        elif b0 - max(r0, g0) > 36.0:
-            chroma_mode = "blue"
 
-        if chroma_mode != "neutral":
-            if chroma_mode == "green":
-                score = g - np.maximum(r, b)
-            elif chroma_mode == "magenta":
-                score = np.minimum(r, b) - g
-            elif chroma_mode == "red":
-                score = r - np.maximum(g, b)
+def _neutral_matte(raw_arr: np.ndarray, ai_arr: np.ndarray | None) -> np.ndarray | None:
+    """Use the same studio matte with or without a person mask; reject unreliable borders."""
+    h, w = raw_arr.shape[:2]
+    rgb = raw_arr[:, :, :3]
+    ai_alpha = ai_arr[:, :, 3] if ai_arr is not None else np.broadcast_to(np.uint8(0), (h, w))
+    border = np.concatenate(
+        [
+            rgb[:3, :, :].reshape(-1, 3),
+            rgb[-3:, :, :].reshape(-1, 3),
+            rgb[:, :3, :].reshape(-1, 3),
+            rgb[:, -3:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    r0, g0, b0 = np.median(border, axis=0).astype(np.float32)
+    border_chroma = float(max(r0, g0, b0) - min(r0, g0, b0))
+    border_luma = float(0.299 * r0 + 0.587 * g0 + 0.114 * b0)
+    border_dist = np.sqrt(np.sum((border - np.array([r0, g0, b0], dtype=np.float32)) ** 2, axis=1))
+    border_uniform_ratio = float(np.mean(border_dist <= 22.0))
+
+    # Only fuse if the outer border really is a uniform neutral/light studio backdrop
+    if border_chroma > 30.0 or border_luma < 140.0 or border_uniform_ratio < 0.45:
+        return None
+
+    bg = np.array([r0, g0, b0], dtype=np.float32)
+    dist = np.empty((h, w), dtype=np.float32)
+    contrast = np.empty((h, w), dtype=np.uint8)
+    px_chroma = np.empty_like(contrast)
+    for y in range(0, h, 128):
+        rows = slice(y, y + 128)
+        block = rgb[rows]
+        delta = block - bg
+        dist[rows] = np.sqrt(np.sum(delta * delta, axis=2))
+        contrast[rows] = np.max(np.abs(delta), axis=2)
+        px_chroma[rows] = np.max(block, axis=2) - np.min(block, axis=2)
+
+    # A pale prop can match the studio color, especially inside glass, lace or
+    # a white blouse. Follow the exterior at the measured noise level instead
+    # of flooding across white highlights. Keep soft studio shadows at the edge.
+    border_noise = np.percentile(border_dist[border_dist <= 22], 95)
+    tolerance = float(np.clip(border_noise * 2 + 4, 10, 22))
+    exterior = _edge_connected_bg_mask((dist <= tolerance) & (px_chroma < 28) & (ai_alpha < 128))
+    shadow = (dist < 44) & (px_chroma < 28) & (ai_alpha < 128) & (rgb.max(axis=2) < bg.max() - 5)
+    # Let broad, even shadows through, but do not follow textured white trim.
+    flat_shadow = ~_dilate_square(~shadow, 2)
+    shadow &= _dilate_square(flat_shadow, 2) | _dilate_square(exterior, 2)
+    exterior |= _edge_connected_bg_mask(exterior | shadow) & shadow
+    # Only punch an enclosed gap if it contains a flat, screen-colored core.
+    # Exact single pixels in textured highlights are not evidence of a hole.
+    exact = (dist < 1) & (px_chroma <= 14) & (ai_alpha < 32)
+    core = ~_dilate_square(~exact, 3)
+    background = exterior | (exact & _dilate_square(core, 3))
+    out = raw_arr.copy()
+    out[background, 3] = 0
+
+    # Estimate coverage only in a narrow band. For C = a*F + (1-a)*B,
+    # |C-B| / |F-B| estimates a, using the local strongest contrast as F.
+    # Avoid unmixing very low alpha or amplifying noise on pale objects.
+    # Two separable passes keep wide, defocused fringes affordable at 4K.
+    near = _dilate_square(background, 3)
+    edge = near & ~background & (ai_alpha < 245)
+    if np.any(edge):
+        # Farther from the outline, taper the correction to avoid carving
+        # holes in light details next to a dark outline.
+        band = np.asarray(Image.fromarray(background.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(3)))
+        strength = np.clip(band[edge].astype(np.float32) / 76, 0, 1)
+        peak = _dilate_square(contrast, 3)[edge].astype(np.float32)
+        ratio = np.minimum(1.0, contrast[edge] * 1.06 / np.maximum(peak, 1))
+        coverage = 1 - strength * (1 - ratio) * np.clip((peak - 35) / 45, 0, 1)
+        coverage = np.maximum(coverage, ai_alpha[edge] / 255.0)
+        recovered = bg + (rgb[edge] - bg) / np.maximum(coverage[:, None], 0.25)
+        out[edge, :3] = np.clip(np.rint(recovered), 0, 255).astype(np.uint8)
+        out[edge, 3] = np.rint(coverage * 255).astype(np.uint8)
+
+    # Preserve the model's soft silhouette where it meets the actual backdrop,
+    # not over opaque props behind the person. Never add low-confidence haze.
+    hair = near & (ai_alpha >= 32) & (ai_alpha < 255) & (dist < 44) & (px_chroma < 28)
+    if ai_arr is not None:
+        out[hair] = ai_arr[hair]
+    return out
+
+
+
+_L0_DENOISE_LAMBDAS: dict[str, float] = {
+    "light": 0.0015,
+    "medium": 0.004,
+    "strong": 0.008,
+}
+
+
+@functools.lru_cache(maxsize=6)
+def _l0_spectrum(h, w):
+    fx = np.zeros((h, w), dtype=np.float32)
+    fy = np.zeros_like(fx)
+    fx[0, 0], fx[0, -1] = 1., -1.
+    fy[0, 0], fy[-1, 0] = 1., -1.
+    return np.abs(np.fft.rfft2(fx)) ** 2 + np.abs(np.fft.rfft2(fy)) ** 2
+
+
+def _has_grain(tile, interior=None):
+    # Count weak high-frequency fluctuations away from high contrast outlines.
+    if min(tile.shape[:2]) < 32:
+        return True
+    channel = tile[:, :, 1].astype(np.int16)
+    mid = channel[1:-1:2, 1:-1:2]
+    residual = abs(4 * mid - channel[:-2:2, 1:-1:2] - channel[2::2, 1:-1:2]
+                   - channel[1:-1:2, :-2:2] - channel[1:-1:2, 2::2])
+    weak = (residual >= 6) & (residual <= 64)
+    if interior is not None:
+        visible = interior[1:-1:2, 1:-1:2]
+        weak &= visible
+        return np.count_nonzero(weak) > np.count_nonzero(visible) * .01
+    return np.count_nonzero(weak) > weak.size * .01
+
+
+def _l0_smooth_rgb_rfft(rgb_u8: np.ndarray, *, lam: float, kappa: float = 2.5, beta_max: float = 2e4) -> np.ndarray:
+    """Fast pure-NumPy L0 Gradient Smoothing (Xu et al. 2011) using rfft2 to remove GPT-style anime grain."""
+    # Contiguous channel planes let both FFT passes operate on the last two axes.
+    s = np.ascontiguousarray(rgb_u8.transpose(2, 0, 1), dtype=np.float32) / 255.0
+    _, h, w = s.shape
+    denorm_2 = _l0_spectrum(h, w)
+    normin1 = np.fft.rfft2(s)
+
+    dx = np.empty_like(s)
+    dy = np.empty_like(s)
+    normin2 = np.empty_like(s)
+
+    beta = 2.0 * float(lam)
+    while beta < beta_max:
+        np.subtract(s[:, :, 1:], s[:, :, :-1], out=dx[:, :, :-1])
+        dx[:, :, -1] = s[:, :, 0] - s[:, :, -1]
+        np.subtract(s[:, 1:], s[:, :-1], out=dy[:, :-1])
+        dy[:, -1] = s[:, 0] - s[:, -1]
+        np.multiply(dx, dx, out=normin2)
+        normin2 += dy * dy
+        keep = (normin2[0] + normin2[1] + normin2[2]) >= (lam / beta)
+        dx *= keep
+        dy *= keep
+        normin2[:, :, 0] = dx[:, :, -1] - dx[:, :, 0]
+        np.subtract(dx[:, :, :-1], dx[:, :, 1:], out=normin2[:, :, 1:])
+        normin2[:, 0] += dy[:, -1] - dy[:, 0]
+        normin2[:, 1:] += dy[:, :-1] - dy[:, 1:]
+        fs = np.fft.rfft2(normin2)
+        fs *= beta
+        fs += normin1
+        fs /= 1.0 + beta * denorm_2
+        s = np.fft.irfft2(fs, s=(h, w), axes=(-2, -1)).astype(np.float32, copy=False)
+        beta *= kappa
+
+    return np.clip(s * 255.0, 0.0, 255.0).astype(np.uint8).transpose(1, 2, 0)
+
+
+def _smooth_tiles(rgb: np.ndarray, lam: float, *, size: int = 512, halo: int = 32,
+                  interior: np.ndarray | None = None) -> np.ndarray:
+    """Two bounded workers per serialized image. Keep tile boundaries and FFT input identical."""
+    h, w = rgb.shape[:2]
+    if max(h, w) <= size:
+        return _l0_smooth_rgb_rfft(rgb, lam=lam) if _has_grain(rgb, interior) else rgb.copy()
+    output = rgb.copy()
+
+    def smooth(origin):
+        y, x = origin
+        y0, x0 = max(0, y - halo), max(0, x - halo)
+        y1, x1 = min(h, y + size), min(w, x + size)
+        if interior is not None and not interior[y:y1, x:x1].any():
+            return
+        if not _has_grain(rgb[y:y1, x:x1], None if interior is None else interior[y:y1, x:x1]):
+            return
+        tile = _l0_smooth_rgb_rfft(rgb[y0:y1 + halo, x0:x1 + halo], lam=lam)
+        output[y:y1, x:x1] = tile[y - y0:y1 - y0, x - x0:x1 - x0]
+
+    origins = ((y, x) for y in range(0, h, size) for x in range(0, w, size))
+    available = _available_commit_mb()
+    if (available is not None and available < 2048) or (os.cpu_count() or 1) < 4:
+        for origin in origins:
+            smooth(origin)
+    else:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe-l0") as pool:
+            list(pool.map(smooth, origins))
+    return output
+
+
+def _encode_portrait_png(image: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format="PNG", compress_level=4)
+    if buf.tell() > MAX_IMAGE_BYTES:
+        buf.seek(0)
+        buf.truncate()
+        image.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+@_serial_image_work
+def validate_native_portrait(data: bytes) -> bytes:
+    with Image.open(io.BytesIO(data)) as image:
+        rgba = image.convert("RGBA")
+        histogram = rgba.getchannel("A").histogram()
+        if sum(histogram[:24]) < .02 * rgba.width * rgba.height or not sum(histogram[24:]):
+            raise RuntimeError("当前生图渠道未返回有效的原生透明立绘，请在「立绘与画质」切换抠图方式。")
+        if image.format == "PNG" and image.mode == "RGBA" and len(data) <= MAX_IMAGE_BYTES:
+            return data
+        return _encode_portrait_png(rgba)
+
+
+def _preserve_directional_lines(original, smooth, strength):
+    """Blend original detail back where nearby gradients share a direction, not in grain."""
+    # Small overlapping strips bound temporary buffers even for full-resolution portraits.
+    previous_tail = None
+    for start in range(0, len(original), 192):
+        top = max(0, start - 6)
+        block = original[top:start + 198, :, :3]
+        gray = np.asarray(Image.fromarray(block).convert("L"), dtype=np.float32)
+        if min(gray.shape) < 3:
+            continue
+        dy, dx = np.gradient(gray)
+
+        def mean(v):
+            # A 7x7 local average of the structure tensor, via summed areas.
+            table = np.pad(v, ((3, 3), (3, 3)), mode="edge")
+            table = np.pad(table, ((1, 0), (1, 0))).cumsum(0, dtype=np.float64).cumsum(1)
+            return ((table[7:, 7:] - table[:-7, 7:] - table[7:, :-7] + table[:-7, :-7]) / 49).astype(np.float32)
+
+        xx, yy, xy = mean(dx * dx), mean(dy * dy), mean(dx * dy)
+        power = xx + yy
+        coherence = np.hypot(xx - yy, 2 * xy) / (power + 1e-6)
+        weight = strength * np.clip((coherence - .32) / .48, 0, 1) * np.clip((power - 2) / 22, 0, 1)
+        rows = slice(start, start + 192)
+        factor = weight[start - top:start - top + 192, :, None]
+        # L0 also flattens soft shading without strong oriented gradients. Recover
+        # the spatially coherent part of its residual, not isolated pixel noise.
+        end = min(start + 192, len(original))
+        residual = block.astype(np.int16) - smooth[top:top + len(block), :, :3]
+        # The preceding strip has already been updated in place.
+        if previous_tail is not None:
+            residual[:start - top] = previous_tail
+        previous_tail = residual[end - top - 6:end - top].copy()
+        local = slice(start - top, end - top)
+        diff = residual[local].astype(np.float32)
+        encoded = np.clip(residual * 3 + 128, 0, 255).astype(np.uint8)
+        low = np.asarray(Image.fromarray(encoded).filter(ImageFilter.GaussianBlur(1.35)))
+        tone = (low[local].astype(np.float32) - 128) / 3
+        # Never move a channel past its source value or alter a protected edge.
+        np.clip(tone, np.minimum(diff, 0), np.maximum(diff, 0), out=tone)
+        tone_gain = np.float32(min(.96, strength + .16)) * (original[rows, :, 3:4] == 255)
+        correction = diff * factor + tone * (1 - factor) * tone_gain
+        smooth[rows] = np.rint(smooth[rows] + correction).astype(np.uint8)
+
+
+@_serial_image_work
+def denoise_anime_l0_bytes(image_bytes: bytes, *, level: str = "medium", preserve_lines: bool = False) -> bytes:
+    """Apply edge-preserving L0 gradient smoothing to anime illustrations while preserving RGBA transparency."""
+    clean_level = str(level or "off").strip().lower()
+    lam = _L0_DENOISE_LAMBDAS.get(clean_level)
+    if not lam:
+        return image_bytes
+
+    with Image.open(io.BytesIO(image_bytes)) as raw:
+        has_alpha = raw.mode in ("RGBA", "LA") or (raw.mode == "P" and "transparency" in raw.info)
+        if has_alpha:
+            rgba = raw.convert("RGBA")
+            arr = np.asarray(rgba, dtype=np.uint8).copy()
+            alpha = arr[:, :, 3]
+            # Composite onto neutral light backdrop before smoothing to prevent dark halo bleeding across transparent edges
+            if np.any(alpha < 250):
+                bg = Image.new("RGBA", rgba.size, (246, 243, 238, 255))
+                comp_rgb = np.asarray(Image.alpha_composite(bg, rgba).convert("RGB"), dtype=np.uint8)
+                interior = _dilate_square(alpha < 250, 2) == 0
+                smoothed_rgb = _smooth_tiles(comp_rgb, lam=lam, interior=interior)
+                # The composite is only solver input, never straight-alpha RGB.
+                # Keep the original edge and its 2px neighborhood to avoid halos.
+                np.copyto(smoothed_rgb, arr[:, :, :3], where=~interior[:, :, None])
             else:
-                score = b - np.maximum(r, g)
-            dist_bg = np.abs(r - r0) + np.abs(g - g0) + np.abs(b - b0)
-            rn, gn, bn = r / 255.0, g / 255.0, b / 255.0
-            mx = np.maximum(np.maximum(rn, gn), bn)
-            mn = np.minimum(np.minimum(rn, gn), bn)
-            df = mx - mn
-            sat = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
-            hue = np.zeros_like(mx)
-            nz = df > 1e-5
-            safe_df = np.where(nz, df, 1.0)
-            r_max = nz & (mx == rn)
-            g_max = nz & (mx == gn) & (~r_max)
-            b_max = nz & (~r_max) & (~g_max)
-            hue[r_max] = (60.0 * ((gn[r_max] - bn[r_max]) / safe_df[r_max]) + 360.0) % 360.0
-            hue[g_max] = (60.0 * ((bn[g_max] - rn[g_max]) / safe_df[g_max]) + 120.0) % 360.0
-            hue[b_max] = (60.0 * ((rn[b_max] - gn[b_max]) / safe_df[b_max]) + 240.0) % 360.0
+                smoothed_rgb = _smooth_tiles(arr[:, :, :3], lam=lam)
+            if preserve_lines:
+                _preserve_directional_lines(arr, smoothed_rgb, {"light": .85, "medium": .72, "strong": .45}[clean_level])
+            arr[:, :, :3] = smoothed_rgb
+            arr[:, :, 3] = alpha
+            return _encode_portrait_png(Image.fromarray(arr))
 
-            # Outside the AI person mask, clear ONLY high-purity true chroma backdrop pixels (strict hue + dist_bg)
-            # so warm walnut wood, golden sunset lighting, or natural foliage are never chewed up.
-            outside_person = ai_alpha < 64
-            if chroma_mode == "red":
-                pure_red_hue = (hue >= 350.0) | (hue <= 8.0)
-                scenery_bg = (
-                    outside_person
-                    & pure_red_hue
-                    & (r > 175.0)
-                    & (g < 75.0)
-                    & (b < 75.0)
-                    & (score > 95.0)
-                    & (sat > 0.62)
-                    & (dist_bg < 105.0)
-                )
-            elif chroma_mode == "green":
-                pure_green_hue = (hue >= 88.0) & (hue <= 155.0)
-                scenery_bg = (
-                    outside_person
-                    & pure_green_hue
-                    & (g > 155.0)
-                    & (score > 65.0)
-                    & (sat > 0.45)
-                    & (dist_bg < 105.0)
-                )
-            elif chroma_mode == "magenta":
-                pure_mag_hue = (hue >= 286.0) & (hue <= 318.0)
-                scenery_bg = (
-                    outside_person
-                    & pure_mag_hue
-                    & (score > 75.0)
-                    & (sat > 0.48)
-                    & (dist_bg < 105.0)
-                )
-            else:
-                pure_blue_hue = (hue >= 210.0) & (hue <= 246.0)
-                scenery_bg = (
-                    outside_person
-                    & pure_blue_hue
-                    & (b > 155.0)
-                    & (score > 75.0)
-                    & (sat > 0.48)
-                    & (dist_bg < 105.0)
-                )
-
-            if np.any(scenery_bg):
-                # Only feather 1px immediate anti-aliased fringe of cleared pockets (never chew wood/leaves)
-                ch_arr[scenery_bg, 3] = 0
-                halo = (
-                    np.asarray(
-                        Image.fromarray(scenery_bg.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(3))
-                    )
-                    > 127
-                ) & (~scenery_bg) & outside_person & (score > 45.0) & (sat > 0.42) & (dist_bg < 135.0)
-                if np.any(halo):
-                    ch_arr[halo, 3] = np.minimum(
-                        ch_arr[halo, 3],
-                        (np.clip((95.0 - score[halo]) / 50.0, 0.0, 1.0) * 255.0).astype(np.uint8),
-                    )
-
-        # 1. Union alpha: keep both cleaned themed scenery (chroma) and full character subject (AI)
-        merged_alpha = np.maximum(ch_arr[:, :, 3], ai_alpha)
-        # 2. Restore untouched original RGB inside high-confidence AI person interior so pupils/ribbons never despill
-        person_interior = ai_alpha >= 200
-        ch_arr[person_interior, :3] = raw_arr[person_interior, :3]
-        ch_arr[:, :, 3] = merged_alpha
-
-        buf = io.BytesIO()
-        Image.fromarray(ch_arr, mode="RGBA").save(buf, format="PNG", optimize=True)
-        return buf.getvalue()
+        rgb = raw.convert("RGB")
+        smoothed = _smooth_tiles(np.asarray(rgb, dtype=np.uint8), lam=lam)
+        return _encode_portrait_png(Image.fromarray(smoothed))
 
 
 def _extract_remote_cutout_bytes(raw_body: bytes, content_type: str) -> bytes:
@@ -1100,11 +1455,437 @@ async def keyout_portrait_remote_async(
             return _extract_remote_cutout_bytes(raw_body, resp.headers.get("Content-Type", ""))
 
 
-def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
-    """Remove solid chroma-key (green/magenta/blue) or neutral studio background into transparent RGBA PNG."""
+def _red_screen_spill(rgb: np.ndarray, background: np.ndarray) -> np.ndarray:
+    """Follow red matte bleed into hair/lighting, not isolated reds in the subject."""
+    r, g, b = rgb.transpose(2, 0, 1)
+    # Compression and blue hair turn pure red into crimson or orange. Require
+    # both channel margins, and a short path back to an established screen gap.
+    possible = (r >= 125) & (r - g > 78) & (r - b > 54) & (g < 90) & (b < 142)
+    possible &= (g - b < 29) | (r - g > 125)
+    radius = max(8, min(128, min(background.shape) // 20))
+    near = np.asarray(Image.fromarray(background.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+    # Gaps behind hair are often disconnected from the edge. Use a high-red
+    # core as evidence; never seed from dark burgundy trim or warm highlights.
+    core = (r >= 188) & (r - g >= 135) & (r - b >= 100) & (g < 66)
+    # A nearly pure screen in a deep slot (e.g. between a skirt and rail)
+    # can sit farther than the normal edge band. Keep tiny interior accents.
+    deep = core & (r > 214) & (g < 45) & (b < 90) & ~background & (near == 0)
+    deep = _filter_small_connected_components(deep, max(48, radius // 2))
+    spill = (possible & ~background & core & (near > 0)) | deep
+    y, x = np.nonzero(possible & ~background & ~spill & ((near > 0) | _dilate_square(deep, 6)))
+    if len(y):
+        pad = np.pad(spill | (background & (r > 180)), 1)
+        for _ in range(12):
+            reached = pad[y, x+1] | pad[y+2, x+1] | pad[y+1, x] | pad[y+1, x+2]
+            if not reached.any():
+                break
+            yy, xx = y[reached], x[reached]
+            spill[yy, xx] = True
+            pad[yy+1, xx+1] = True
+            y, x = y[~reached], x[~reached]
+    return spill
+
+
+def _refine_screen_edge(raw, rgb_out, alpha, background, screen, score, dist):
+    """Recover straight RGB and coverage only where nearby foreground explains the mix."""
+    # Only revisit the foreground side. Reopening cleared JPEG speckles creates halos.
+    rim = np.asarray(Image.fromarray(background.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(3)))
+    y, x = np.nonzero((rim > 0) & ~background & (score > 8) & (dist > 30))
+    h, w = alpha.shape
+    bg = np.asarray(screen, dtype=np.float32)
+    for start in range(0, len(y), 65536):
+        yy, xx = y[start:start+65536], x[start:start+65536]
+        delta = raw[yy, xx, :3].astype(np.float32) - bg
+        best = np.full(len(yy), 18**2, dtype=np.float32)
+        stable = np.zeros(len(yy), dtype=bool)
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+            sy, sx = (yy + 4*dy).clip(0, h-1), (xx + 4*dx).clip(0, w-1)
+            fg = raw[sy, sx, :3].astype(np.float32) - bg
+            # Do not desaturate solid warm wood that continues into the prop.
+            stable |= (rim[sy, sx] == 0) & (np.abs(fg - delta).max(1) <= 6)
+            # Project C-B onto F-B. Reject unrelated neighbors and near-screen samples.
+            a = (delta * fg).sum(1) / np.maximum((fg * fg).sum(1), 1)
+            error = ((delta - a[:, None] * fg)**2).sum(1)
+            valid = (~background[sy, sx] & (score[sy, sx] < score[yy, xx] - 10)
+                     & (a > .10) & (a < .96) & (error < best))
+            best[valid] = error[valid]
+            ty, tx = yy[valid], xx[valid]
+            rgb_out[ty, tx] = raw[sy[valid], sx[valid], :3]
+            alpha[ty, tx] = np.rint(255 * a[valid]).astype(np.uint8)
+        ty, tx = yy[stable], xx[stable]
+        rgb_out[ty, tx] = raw[ty, tx, :3]
+        alpha[ty, tx] = 255
+
+
+def _screen_masks(rgb: np.ndarray, dist_bg: np.ndarray, chroma_mode: str):
+    """Compute HSV only for one strip. Connectivity and feathering stay full-frame."""
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    if chroma_mode == "green":
+        score = g - np.maximum(r, b)
+    elif chroma_mode == "magenta":
+        score = np.minimum(r, b) - g
+    elif chroma_mode == "red":
+        score = r - np.maximum(g, b)
+    else:
+        score = b - np.maximum(r, g)
+
+    # Vectorized HSV computation to catch darkened/shadowed chroma pockets inside hair
+    rn, gn, bn = r / 255.0, g / 255.0, b / 255.0
+    mx = np.maximum(np.maximum(rn, gn), bn)
+    mn = np.minimum(np.minimum(rn, gn), bn)
+    df = mx - mn
+    sat = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
+    val = mx
+
+    hue = np.zeros_like(mx)
+    nonzero = df > 1e-5
+    safe_df = np.where(nonzero, df, 1.0)
+    r_max = nonzero & (mx == rn)
+    g_max = nonzero & (mx == gn) & (~r_max)
+    b_max = nonzero & (~r_max) & (~g_max)
+    hue[r_max] = (60.0 * ((gn[r_max] - bn[r_max]) / safe_df[r_max]) + 360.0) % 360.0
+    hue[g_max] = (60.0 * ((bn[g_max] - rn[g_max]) / safe_df[g_max]) + 120.0) % 360.0
+    hue[b_max] = (60.0 * ((rn[b_max] - gn[b_max]) / safe_df[b_max]) + 240.0) % 360.0
+
+    if chroma_mode == "green":
+        # Pure green screen hue band ~86..162 deg (protects olive-green foliage, blue hair & warm skin)
+        chroma_hue_match = (hue >= 86.0) & (hue <= 162.0) & (sat > 0.32) & (val > 0.16) & (score > 24.0)
+    elif chroma_mode == "magenta":
+        chroma_hue_match = (hue >= 282.0) & (hue <= 322.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
+    elif chroma_mode == "red":
+        # High-saturation pure red band (~346..360 or 0..12 deg) so warm skin, walnut wood & pastel pink stay opaque
+        chroma_hue_match = ((hue >= 346.0) | (hue <= 12.0)) & (sat > 0.52) & (val > 0.18) & (score > 46.0)
+    else:
+        chroma_hue_match = (hue >= 206.0) & (hue <= 248.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
+
+    # Chroma-dominant exterior pixels plus strictly-verified enclosed chroma-screen pockets (between legs / arms).
+    # Every screen color requires a strict hue band + saturation guard so natural foliage/wood/petals/stone stay intact.
+    if chroma_mode == "red":
+        pure_red_band = (hue >= 346.0) | (hue <= 12.0)
+        cand = (
+            (pure_red_band & (score > 58.0) & (sat > 0.52) & (r > 130.0))
+            | ((dist_bg < 64.0) & (score > 20.0))
+            | chroma_hue_match
+        )
+        inner_holes = pure_red_band & (score > 72.0) & (dist_bg < 92.0) & (sat > 0.56)
+    elif chroma_mode == "green":
+        pure_green_band = (hue >= 86.0) & (hue <= 162.0)
+        cand = (
+            (pure_green_band & (score > 26.0) & (sat > 0.30))
+            | ((dist_bg < 58.0) & (score > 10.0))
+            | chroma_hue_match
+        )
+        inner_holes = (pure_green_band & (score > 52.0) & (dist_bg < 95.0)) | (
+            chroma_hue_match & (score > 24.0) & (sat > 0.34)
+        )
+    elif chroma_mode == "magenta":
+        pure_mag_band = (hue >= 282.0) & (hue <= 322.0)
+        cand = (
+            (pure_mag_band & (score > 34.0) & (sat > 0.36))
+            | ((dist_bg < 58.0) & (score > 12.0))
+            | chroma_hue_match
+        )
+        inner_holes = pure_mag_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
+    else:
+        pure_blue_band = (hue >= 206.0) & (hue <= 248.0)
+        cand = (
+            (pure_blue_band & (score > 34.0) & (sat > 0.36))
+            | ((dist_bg < 58.0) & (score > 12.0))
+            | chroma_hue_match
+        )
+        inner_holes = pure_blue_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
+
+    # Tighter color match for isolated screen pixels between leaves and props.
+    if chroma_mode == "red":
+        pure_red_hue = (hue >= 350.0) | (hue <= 8.0)
+        scenery_bg = (
+            pure_red_hue
+            & (r > 175.0)
+            & (g < 75.0)
+            & (b < 75.0)
+            & (score > 95.0)
+            & (sat > 0.62)
+            & (dist_bg < 105.0)
+        )
+    elif chroma_mode == "green":
+        pure_green_hue = (hue >= 88.0) & (hue <= 155.0)
+        scenery_bg = (
+            pure_green_hue
+            & (g > 155.0)
+            & (score > 65.0)
+            & (sat > 0.45)
+            & (dist_bg < 105.0)
+        )
+    elif chroma_mode == "magenta":
+        pure_mag_hue = (hue >= 286.0) & (hue <= 318.0)
+        scenery_bg = (
+            pure_mag_hue
+            & (score > 75.0)
+            & (sat > 0.48)
+            & (dist_bg < 105.0)
+        )
+    else:
+        pure_blue_hue = (hue >= 210.0) & (hue <= 246.0)
+        scenery_bg = (
+            pure_blue_hue
+            & (b > 155.0)
+            & (score > 75.0)
+            & (sat > 0.48)
+            & (dist_bg < 105.0)
+        )
+
+    return score, sat, chroma_hue_match, cand, inner_holes, scenery_bg
+
+
+def _restore_transmission(source, out_rgb, alpha, score, screen, mode):
+    """Estimate partial coverage only on broad, bright, mixed screen surfaces."""
+    r, g, b = (source[:, :, k] for k in range(3))
+    radius = max(16, min(32, min(alpha.shape) // 100))
+    if mode == "green":
+        key, floor = g, np.minimum(r, b)
+    elif mode == "magenta":
+        key, floor = np.minimum(r, b), g
+    else:
+        key, floor = b, np.minimum(r, g)
+    mixed = (score > 20) & (key >= 128) & (floor >= 40)
+    if np.count_nonzero(mixed) < radius * radius * 2:
+        return
+
+    def density(mask, size):
+        return np.asarray(Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(size)))
+
+    # Thin spill, shadowed hair gaps and isolated green details are not sheets.
+    cores = (density(mixed, radius) > 155) & (density(mixed & (alpha < 64), radius) > 55)
+    if not cores.any():
+        return
+    # Adjacent panes can be separated by opaque ribs or a foreground figure.
+    nearby = density(cores, radius * 6) > 0
+    cores |= nearby & (density(mixed, radius) > 85)
+    zone = density(cores, radius * 2) > 0
+    zone &= (score > 0) & (key >= 105) & (floor >= 24)
+    if mode != "green":
+        # Do not extend into opaque violet clothing or blue hair.
+        zone &= (alpha < 200) | (mixed & (score > 45) & (density(mixed, radius) > 150))
+    pixels = source[zone, :3].astype(np.float32)
+    bg = np.asarray(screen, dtype=np.float32)
+    # Solve C = a*F + (1-a)*B, assuming near-neutral transmitted highlights.
+    # Use the measured screen, including its nonzero channels (e.g. cobalt).
+    axis = bg - bg.mean()
+    transmission = np.clip((pixels * axis).sum(1) / max(1., axis @ axis), 0, 0.94)
+    transmission = np.minimum(transmission, (pixels / np.maximum(bg, 1)).min(1))
+    coverage = 1 - transmission
+    fg = (pixels - transmission[:, None] * bg) / coverage[:, None]
+    out_rgb[zone] = np.clip(fg, 0, 255).astype(np.uint8)
+    alpha[zone] = np.rint(coverage * 255).astype(np.uint8)
+
+
+def _audit_screen_matte(raw, rgb, alpha, dist, score, exterior):
+    """Score two mattes in suspicious regions only, without decoding a second frame."""
+    # Screen in isolated foreground crumbs, or solid dark artwork cleared by hue alone.
+    # A strong chroma cast on an otherwise bright pixel can be real transmission.
+    near_clear = np.asarray(Image.fromarray(alpha).filter(ImageFilter.BoxBlur(3)))
+    residue = (alpha > 25) & (dist < 32) & (near_clear < 80)
+    dark = (alpha < 8) & (dist > 235) & (score < 55) & (near_clear > 150) & ~exterior
+    if dark.any():
+        dark &= (raw[:, :, 0] < 105) & (raw[:, :, 1] < 105) & (raw[:, :, 2] < 105)
+    if not residue.any() and not dark.any():
+        return
+    # A conservative alternate keeps dark linework, clears only nearly exact
+    # screen fragments. Prefer it only if confidence-weighted mismatch falls.
+    suspect = residue | dark
+    current = alpha[suspect].astype(np.float32)
+    # Compare local continuity and a distance-derived coverage estimate. A
+    # nearly solid line next to a gap should not be replaced by a weak guess.
+    target = np.clip((dist[suspect] - 12.) * 1.05, 0., 255.)
+    alternate = np.where(dark[suspect], 220., 0.)
+
+    def penalty(values):
+        return np.abs(values - target) + .35 * np.abs(values - near_clear[suspect])
+
+    improve = penalty(alternate) + 8 < penalty(current)
+    alpha[suspect] = np.where(improve, alternate, current).astype(np.uint8)
+    restored = dark & (alpha == 220)
+    rgb[restored] = raw[restored, :3]
+
+
+def _repair_matte(raw, rgb, alpha, screen, score, dist):
+    """Audit suspect holes against nearby solid colors. Only reopen supported mixtures."""
+    solid = (alpha >= 245) & (score < 24)
+    # Estimate local strand color by normalized convolution at original resolution.
+    radius = min(24, max(6, min(alpha.shape) // 95))
+    density = np.asarray(Image.fromarray(solid.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+    suspect = (density >= 5) & (alpha < 48) & (dist > 45) & (score > 12)
+    if radius > 6:
+        # Residual key tint on the opaque side of an edge (e.g. a hair curl).
+        rim = np.asarray(Image.fromarray(alpha).filter(ImageFilter.BoxBlur(5)))
+        suspect |= (density >= 45) & (alpha > 220) & (rim < 230) & (score > 16) & (dist > 65)
+    if not suspect.any():
+        return
+    y, x = np.nonzero(suspect)
+    bg = np.asarray(screen, dtype=np.float32)
+    def local(channel):
+        blurred = Image.fromarray(channel).filter(ImageFilter.BoxBlur(radius))
+        return np.asarray(blurred)[y, x].astype(np.float32)
+    weight = density[y, x].astype(np.float32)
+    fg = np.stack([local(np.where(solid, ch, 0)) for ch in raw[:, :, :3].transpose(2, 0, 1)], 1)
+    fg *= (255 / np.maximum(weight, 1))[:, None]
+    delta = raw[y, x, :3].astype(np.float32) - bg
+    axis = fg - bg
+    a = np.clip((delta * axis).sum(1) / np.maximum((axis * axis).sum(1), 1), 0, 1)
+    # Compare the current matte and a conservative soft alternative by their
+    # reconstruction errors on the original screen. Never restore pure holes.
+    old = (rgb[y, x].astype(np.float32) - bg) * (alpha[y, x, None] / 255.)
+    before = np.abs(delta - old).max(1)
+    after = np.abs(delta - a[:, None] * axis).max(1)
+    accept = (weight >= 9) & (a > .14) & (a < .98) & (after < 27) & (after + 12 < before)
+    # Dark fine strands are often strongly tinted by a lit backdrop. Permit a
+    # larger residual only when the local ink is dark and the fit improves.
+    accept |= ((weight >= 8) & (fg.max(1) < 155) & (a > .2) & (a < .96)
+               & (after < 46) & (after * 2 < before))
+    if radius > 6:
+        tinted = (alpha[y, x] > 220) & (fg.max(1) < 155) & (a > .36) & (a < .97) & (after < 33)
+        accept |= tinted
+        # Let thin, tinted extensions continue beyond the first few edge pixels.
+        # Require several neighbours, and fade low-confidence support gradually.
+        support = (weight >= 5) & (fg.max(1) < 165) & (a > .16) & (after < 55) & (after * 1.5 < before)
+        a[support & ~accept] *= np.clip((weight[support & ~accept] - 4) / 14, 0, 1)
+        accept |= support
+    yy, xx = y[accept], x[accept]
+    alpha[yy, xx] = np.rint(255 * a[accept]).astype(np.uint8)
+    rgb[yy, xx] = np.clip(fg[accept], 0, 255).astype(np.uint8)
+
+
+def _recover_mixed_edges(raw, rgb, alpha, screen, score, dist, mode):
+    """Recover tinted lines beyond the radius of opaque samples and small gaps in panes."""
+    bg = np.asarray(screen, dtype=np.float32)
+    # Pixels that really match the screen are holes, even inside a glass frame.
+    # Estimate support from the source, not the damaged alpha of a broken curl.
+    signal = Image.fromarray((dist > 68).astype(np.uint8) * 255)
+    support = np.asarray(signal.filter(ImageFilter.BoxBlur(2)))
+    # A dark key-colored pocket surrounded only by opaque hair is not evidence
+    # of a strand. Only reopen mixtures within reach of a real screen sample.
+    key_near = np.asarray(Image.fromarray((dist < 42).astype(np.uint8) * 255).filter(
+        ImageFilter.BoxBlur(min(20, max(4, min(alpha.shape) // 110)))))
+    for start in range(0, len(alpha), 128):
+        rows = slice(start, start + 128)
+        mask = ((score[rows] > 12) & (dist[rows] > 44) & (support[rows] >= 42)
+                & (alpha[rows] < 240) & (key_near[rows] > 0))
+        y, x = np.nonzero(mask)
+        if not len(y):
+            continue
+        y += start
+        pixels = raw[y, x, :3].astype(np.float32)
+        r, g, b = pixels.T
+        if mode == "magenta":
+            excess = np.minimum(r, b) - g
+            scale = min(bg[0], bg[2]) - bg[1]
+            evidence = g
+            attenuation = min(bg[0], bg[2]) - np.minimum(r, b)
+        elif mode == "green":
+            excess = g - np.maximum(r, b)
+            scale = bg[1] - max(bg[0], bg[2])
+            evidence = np.minimum(r, b)
+            attenuation = bg[1] - g
+        else:
+            excess = b - np.maximum(r, g)
+            scale = bg[2] - max(bg[0], bg[1])
+            evidence = r
+            attenuation = bg[2] - b
+        # Physical bound: transmitted screen cannot contribute more of a channel
+        # than is present. This also keeps a dark strand distinct from a pure gap.
+        trans = np.clip(excess / max(scale, 1.), 0, 1)
+        trans = np.minimum(trans, (pixels / np.maximum(bg, 1)).min(1))
+        a = 1 - trans
+        old = alpha[y, x].astype(np.float32) / 255
+        # Additive glow changes hue without absorbing much of the key light.
+        # Fade in only where the measured screen itself gets darker.
+        floor = 38 if mode == "magenta" else 25
+        confidence = np.clip((attenuation - floor) / 32, 0, 1)
+        restore = (a > old + .09) & (a > .15) & (evidence > 12) & (confidence > 0)
+        if not restore.any():
+            continue
+        yy, xx = y[restore], x[restore]
+        coverage = a[restore, None]
+        fg = (pixels[restore] - (1 - coverage) * bg) / coverage
+        # Limit leftover key tint after unmixing a line.
+        if mode == "green":
+            fg[:, 1] = np.minimum(fg[:, 1], np.maximum(fg[:, 0], fg[:, 2]) + 4)
+        elif mode == "magenta":
+            fg[:, [0, 2]] -= np.maximum(0, np.minimum(fg[:, 0], fg[:, 2]) - fg[:, 1] - 5)[:, None]
+        else:
+            fg[:, 2] = np.minimum(fg[:, 2], np.maximum(fg[:, 0], fg[:, 1]) + 4)
+        # Blend premultiplied contributions so hidden RGB cannot leak into gaps.
+        weight = confidence[restore, None] * coverage
+        prior = (1 - confidence[restore, None]) * old[restore, None]
+        blended = (weight * fg + prior * rgb[yy, xx]) / (weight + prior)
+        rgb[yy, xx] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+        alpha[yy, xx] = np.rint((weight + prior)[:, 0] * 255).astype(np.uint8)
+
+    del support, signal, key_near
+    # Smooth isolated dips inside an otherwise continuous surface. Keep the
+    # recovered straight color; do not turn clear gaps into solid paint.
+    radius = min(22, max(6, min(alpha.shape) // 135))
+    interior = np.asarray(Image.fromarray((alpha < 32).astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+    average = np.asarray(Image.fromarray(alpha).filter(ImageFilter.BoxBlur(radius)))
+    dips = ((interior == 0) & (average > 186) & (alpha >= 80) & (score > 15)
+            & (dist > 120) & (alpha < np.maximum(average, 14) - 14))
+    if dips.any():
+        # Estimate the surrounding plane from the less contaminated samples.
+        # A uniform semi-transparent pane remains unchanged, not fully opaque.
+        clear = Image.fromarray(np.where(score > 12, 0, alpha).astype(np.uint8))
+        reference = np.asarray(clear.filter(ImageFilter.BoxBlur(radius)))
+        fraction = np.asarray(Image.fromarray((score <= 12).astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+        level = reference[dips].astype(np.float32) * 255 / np.maximum(1, fraction[dips])
+        # Feather the correction, not the matte: blurring the matte itself
+        # would close real holes and flatten deliberate transparency gradients.
+        base = alpha[dips].astype(np.float32)
+        mean = average[dips].astype(np.float32)
+        support = np.clip((fraction[dips].astype(np.float32) - 40) / 100, 0, 1)
+        target = mean + support * np.maximum(0, np.minimum(level, 255) - mean)
+        gain = np.clip((mean - 186) / 40, 0, 1) * np.clip((base - 80) / 70, 0, 1)
+        gain *= np.clip((score[dips] - 15) / 24, 0, 1) * np.clip((dist[dips] - 120) / 70, 0, 1)
+        alpha[dips] = np.rint(base + gain * np.minimum(64, target - base - 7)).astype(np.uint8)
+
+
+def _despill_cool_lines(rgb, alpha, dist):
+    """Reduce green reflections only beside cool ink at a green-screen edge."""
+    radius = min(24, max(5, min(alpha.shape) // 100))
+    def nearby(mask):
+        return np.asarray(Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+    r, g, b = rgb.transpose(2, 0, 1)
+    ink = (b > r.astype(np.int16) + 14) & (g <= r) & (alpha > 210) & (r < 165)
+    support = nearby(ink)
+    # Require a real screen boundary and nearby blue/violet linework so green
+    # foliage, gold trim and warm glass are not globally desaturated.
+    zone = (support >= 24) & (nearby(dist < 65) > 0) & (alpha > 45) & (g > r) & (b >= r.astype(np.int16) - 12)
+    excess = g[zone].astype(np.float32) - r[zone]
+    gain = np.minimum(1., support[zone] / 52.)
+    g[zone] = np.rint(g[zone] - gain * excess).astype(np.uint8)
+
+
+class MissingPortraitScreen(ValueError):
+    """The generated scene has no reliable exterior screen to remove."""
+
+
+def _check_portrait_screen(border, width, height, color):
+    # A median exists even for a full-bleed painting. Require actual support
+    # along multiple sides before using that color for edge flood-fill.
+    distance = np.max(np.abs(border.astype(np.float32) - np.asarray(color, np.float32)), axis=1)
+    # A shadowy full-frame set can look uniform at +/-24. For dark colors
+    # require a genuinely flat core before treating the scenery as a screen.
+    if max(color) < 128 and np.mean(distance <= 8) < .30:
+        raise MissingPortraitScreen("原图边缘是深色景物，未检测到稳定纯色幕布，已停止抠图。")
+    matches = distance <= 24
+    sides = np.split(matches, (2 * width, 4 * width, 4 * width + 2 * height))
+    if matches.mean() < .45 or sum(side.mean() >= .35 for side in sides) < 2:
+        raise MissingPortraitScreen("原图四周没有足够的纯色幕布，已停止抠图以免误删景物。")
+
+
+@_serial_image_work
+def keyout_portrait_background_rgba(image_bytes: bytes, *, ai_rgba_bytes: bytes | None = None) -> bytes:
+    """Detect the actual screen and refine scenery, optionally protecting the AI silhouette."""
     with Image.open(io.BytesIO(image_bytes)) as raw:
-        rgba = raw.convert("RGBA")
-        arr = np.asarray(rgba, dtype=np.uint8).copy()
+        arr = np.array(raw.convert("RGBA"), dtype=np.uint8)
 
     h, w, _ = arr.shape
     if h < 8 or w < 8:
@@ -1117,9 +1898,15 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         Image.fromarray(arr, mode="RGBA").save(buf, format="PNG", optimize=True)
         return buf.getvalue()
 
-    rgb = arr[:, :, :3].astype(np.float32)
-    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-
+    ai_arr = None
+    if ai_rgba_bytes is not None:
+        with Image.open(io.BytesIO(ai_rgba_bytes)) as ai:
+            mask = ai.convert("RGBA")
+            if mask.size != (w, h):
+                mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+            ai_arr = np.asarray(mask)
+            del mask
+    rgb = arr[:, :, :3]
     border = np.concatenate(
         [
             rgb[:2, :, :].reshape(-1, 3),
@@ -1130,6 +1917,8 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         axis=0,
     )
     r0, g0, b0 = np.median(border, axis=0)
+    if ai_arr is None:
+        _check_portrait_screen(border, w, h, (r0, g0, b0))
 
     chroma_mode = "neutral"
     if g0 - max(r0, b0) > 36.0:
@@ -1141,99 +1930,47 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
     elif b0 - max(r0, g0) > 36.0:
         chroma_mode = "blue"
 
+    if chroma_mode == "neutral":
+        matte = _neutral_matte(arr, ai_arr)
+        if matte is not None:
+            buf = io.BytesIO()
+            Image.fromarray(matte).save(buf, format="PNG", compress_level=3)
+            return buf.getvalue()
+        if ai_rgba_bytes is not None:
+            return ai_rgba_bytes
+
+    rgb = rgb.astype(np.float32)
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    r0, g0, b0 = np.float32([r0, g0, b0])
     dist_bg = np.abs(r - r0) + np.abs(g - g0) + np.abs(b - b0)
 
     if chroma_mode != "neutral":
-        if chroma_mode == "green":
-            score = g - np.maximum(r, b)
-        elif chroma_mode == "magenta":
-            score = np.minimum(r, b) - g
-        elif chroma_mode == "red":
-            score = r - np.maximum(g, b)
-        else:
-            score = b - np.maximum(r, g)
-
-        # Vectorized HSV computation to catch darkened/shadowed chroma pockets inside hair
-        rn, gn, bn = r / 255.0, g / 255.0, b / 255.0
-        mx = np.maximum(np.maximum(rn, gn), bn)
-        mn = np.minimum(np.minimum(rn, gn), bn)
-        df = mx - mn
-        sat = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
-        val = mx
-
-        hue = np.zeros_like(mx)
-        nonzero = df > 1e-5
-        safe_df = np.where(nonzero, df, 1.0)
-        r_max = nonzero & (mx == rn)
-        g_max = nonzero & (mx == gn) & (~r_max)
-        b_max = nonzero & (~r_max) & (~g_max)
-        hue[r_max] = (60.0 * ((gn[r_max] - bn[r_max]) / safe_df[r_max]) + 360.0) % 360.0
-        hue[g_max] = (60.0 * ((bn[g_max] - rn[g_max]) / safe_df[g_max]) + 120.0) % 360.0
-        hue[b_max] = (60.0 * ((rn[b_max] - gn[b_max]) / safe_df[b_max]) + 240.0) % 360.0
-
-        if chroma_mode == "green":
-            # Pure green screen hue band ~86..162 deg (protects olive-green foliage, blue hair & warm skin)
-            chroma_hue_match = (hue >= 86.0) & (hue <= 162.0) & (sat > 0.32) & (val > 0.16) & (score > 24.0)
-        elif chroma_mode == "magenta":
-            chroma_hue_match = (hue >= 282.0) & (hue <= 322.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
-        elif chroma_mode == "red":
-            # High-saturation pure red band (~346..360 or 0..12 deg) so warm skin, walnut wood & pastel pink stay opaque
-            chroma_hue_match = ((hue >= 346.0) | (hue <= 12.0)) & (sat > 0.52) & (val > 0.18) & (score > 46.0)
-        else:
-            chroma_hue_match = (hue >= 206.0) & (hue <= 248.0) & (sat > 0.36) & (val > 0.16) & (score > 28.0)
-
-        # Chroma-dominant exterior pixels plus strictly-verified enclosed chroma-screen pockets (between legs / arms).
-        # Every screen color requires a strict hue band + saturation guard so natural foliage/wood/petals/stone stay intact.
-        if chroma_mode == "red":
-            pure_red_band = (hue >= 346.0) | (hue <= 12.0)
-            cand = (
-                (pure_red_band & (score > 58.0) & (sat > 0.52) & (r > 130.0))
-                | ((dist_bg < 64.0) & (score > 20.0))
-                | chroma_hue_match
-            )
-            inner_holes = pure_red_band & (score > 72.0) & (dist_bg < 92.0) & (sat > 0.56)
-        elif chroma_mode == "green":
-            pure_green_band = (hue >= 86.0) & (hue <= 162.0)
-            cand = (
-                (pure_green_band & (score > 26.0) & (sat > 0.30))
-                | ((dist_bg < 58.0) & (score > 10.0))
-                | chroma_hue_match
-            )
-            inner_holes = (pure_green_band & (score > 52.0) & (dist_bg < 95.0)) | (
-                chroma_hue_match & (score > 24.0) & (sat > 0.34)
-            )
-        elif chroma_mode == "magenta":
-            pure_mag_band = (hue >= 282.0) & (hue <= 322.0)
-            cand = (
-                (pure_mag_band & (score > 34.0) & (sat > 0.36))
-                | ((dist_bg < 58.0) & (score > 12.0))
-                | chroma_hue_match
-            )
-            inner_holes = pure_mag_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
-        else:
-            pure_blue_band = (hue >= 206.0) & (hue <= 248.0)
-            cand = (
-                (pure_blue_band & (score > 34.0) & (sat > 0.36))
-                | ((dist_bg < 58.0) & (score > 12.0))
-                | chroma_hue_match
-            )
-            inner_holes = pure_blue_band & (score > 58.0) & (dist_bg < 58.0) & (sat > 0.42)
+        score = np.empty((h, w), dtype=np.int16)
+        sat = np.empty((h, w), dtype=np.float32)
+        chroma_hue_match, cand, inner_holes, strict = [np.empty((h, w), dtype=bool) for _ in range(4)]
+        for y in range(0, h, 128):
+            rows = slice(y, y + 128)
+            (score[rows], sat[rows], chroma_hue_match[rows], cand[rows], inner_holes[rows],
+             strict[rows]) = _screen_masks(rgb[rows], dist_bg[rows], chroma_mode)
 
         ext_bg = _edge_connected_bg_mask(cand)
         inner_only = inner_holes & (~ext_bg)
         min_hole_px = min(380, max(48, int(h * w * 0.00025)))
         if np.any(inner_only):
             inner_holes = _filter_small_connected_components(inner_only, min_hole_px)
+            # Tiny enclosed gaps in foliage rarely meet the full-size area cutoff.
+            # Only relax it for cores nearly identical to the measured screen.
+            # Require nearby exterior screen: deep interior reds may be printed art.
+            radius = max(8, min(128, min(h, w) // 20))
+            nearby = np.asarray(Image.fromarray(ext_bg.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+            exact = inner_only & ~inner_holes & (dist_bg <= 32) & (nearby > 0)
+            inner_holes |= _filter_small_connected_components(exact, 12)
         else:
             inner_holes = np.zeros_like(ext_bg, dtype=bool)
 
         if np.any(inner_holes):
             for _ in range(12):
-                grown = (
-                    np.asarray(
-                        Image.fromarray(inner_holes.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(5))
-                    ) > 127
-                ) & cand
+                grown = _dilate_square(inner_holes, 2) & cand
                 if np.array_equal(grown, inner_holes):
                     break
                 inner_holes = grown
@@ -1241,9 +1978,9 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         else:
             full_bg = ext_bg
 
-        dilated = np.asarray(
-            Image.fromarray(full_bg.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(5))
-        ) > 127
+        if chroma_mode == "red":
+            red_spill = _red_screen_spill(rgb, full_bg)
+        dilated = _dilate_square(full_bg, 2)
         halo = dilated & (~full_bg)
 
         alpha = np.full((h, w), 255.0, dtype=np.float32)
@@ -1255,9 +1992,7 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
             halo_spill = halo & (sat > 0.45) & (score > 24.0)
             alpha[halo_spill] *= np.clip((64.0 - score[halo_spill]) / 40.0, 0.08, 1.0)
 
-            despill_zone = np.asarray(
-                Image.fromarray(full_bg.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(7))
-            ) > 127
+            despill_zone = _dilate_square(full_bg, 3)
             despill_mask = despill_zone & (alpha > 0.0) & (sat > 0.42) & (score > 16.0)
             cap = np.maximum(g, b) + 8.0
             r[despill_mask] = np.minimum(r[despill_mask], cap[despill_mask])
@@ -1273,9 +2008,7 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
 
             # Despill edge halo + slight inward fringe + shadowed chroma edge tint to suppress green bounce on hair
             despill_zone = (
-                np.asarray(
-                    Image.fromarray(full_bg.astype(np.uint8) * 255, mode="L").filter(ImageFilter.MaxFilter(11))
-                ) > 127
+                _dilate_square(full_bg, 5)
             ) | (chroma_hue_match & (alpha > 0.0))
             despill_mask = despill_zone & (alpha > 0.0) & ((score > 1.5) | chroma_hue_match)
 
@@ -1290,10 +2023,60 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
                 cap = np.maximum(r, g) + 3.0
                 b[despill_mask] = np.minimum(b[despill_mask], cap[despill_mask])
 
-        out_rgb = np.stack([r, g, b], axis=-1)
-        out_rgb = np.clip(out_rgb, 0, 255).astype(np.uint8)
+        del cand, inner_holes, inner_only, halo, despill_zone, despill_mask, cap, chroma_hue_match
+        out_rgb = np.clip(rgb, 0, 255, out=rgb).astype(np.uint8)
+        del rgb, r, g, b
         alpha_u8 = np.clip(alpha, 0, 255).astype(np.uint8)
         alpha_u8[alpha_u8 < 12] = 0
+        _refine_screen_edge(arr, out_rgb, alpha_u8, full_bg, (r0, g0, b0), score, dist_bg)
+        # With no person mask, avoid punching out small accessories deep inside the subject.
+        # Nearby gaps and their one-pixel fringes get the same cleanup as AI fusion.
+        if ai_arr is None:
+            radius = max(8, min(128, min(h, w) // 20))
+            near = np.asarray(Image.fromarray(full_bg.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius)))
+            strict &= near > 0
+        else:
+            ai_alpha = ai_arr[:, :, 3]
+            strict &= ai_alpha < 64
+        if chroma_mode == "red":
+            strict |= red_spill
+            # A newly uncovered gap has a mixed fringe too. Suppress its red
+            # component without treating the whole warm foreground as matte.
+            rim = _dilate_square(red_spill, 2) & ~strict & (score > 32)
+            if ai_arr is not None:
+                rim &= ai_alpha < 64
+            if np.any(rim):
+                coverage = np.clip(1 - (score[rim] - 32) / 145, 0, 1)
+                alpha_u8[rim] = np.minimum(alpha_u8[rim], np.rint(255 * coverage).astype(np.uint8))
+                cap = np.maximum(out_rgb[:, :, 1][rim], out_rgb[:, :, 2][rim]).astype(np.int16) + 28
+                out_rgb[:, :, 0][rim] = np.minimum(out_rgb[:, :, 0][rim], cap)
+        alpha_u8[strict] = 0
+        fringe = _dilate_square(strict, 1)
+        fringe &= ~strict & (score > 45) & (sat > 0.42) & (dist_bg < 135)
+        if ai_arr is not None:
+            fringe &= ai_alpha < 64
+        limit = np.clip((95.0 - score[fringe]) * 5.1, 0, 255).astype(np.uint8)
+        alpha_u8[fringe] = np.minimum(alpha_u8[fringe], limit)
+        if chroma_mode != "red":
+            screen = (r0, g0, b0)
+            del sat, alpha, fringe, strict, full_bg, dilated
+            _restore_transmission(arr, out_rgb, alpha_u8, score, screen, chroma_mode)
+            _audit_screen_matte(arr, out_rgb, alpha_u8, dist_bg, score, ext_bg)
+            _repair_matte(arr, out_rgb, alpha_u8, screen, score, dist_bg)
+            _recover_mixed_edges(arr, out_rgb, alpha_u8, screen, score, dist_bg, chroma_mode)
+            if chroma_mode == "green":
+                _despill_cool_lines(out_rgb, alpha_u8, dist_bg)
+        if ai_arr is not None:
+            if chroma_mode == "red":
+                np.maximum(alpha_u8, ai_alpha, out=alpha_u8)
+                interior = ai_alpha >= 200
+            else:
+                # A semantic silhouette may span a clear gap. Never paste raw
+                # screen RGB back over recovered hair or a translucent surface.
+                safe = (score < 12) & (dist_bg > 90)
+                np.maximum(alpha_u8, ai_alpha, out=alpha_u8, where=safe)
+                interior = (ai_alpha >= 200) & safe
+            out_rgb[interior] = arr[interior, :3]
         arr[:, :, :3] = out_rgb
         arr[:, :, 3] = alpha_u8
     else:
@@ -1317,9 +2100,7 @@ def keyout_portrait_background_rgba(image_bytes: bytes) -> bytes:
         arr[:, :, 3] = np.clip(alpha, 0, 255).astype(np.uint8)
 
     out_img = Image.fromarray(arr, mode="RGBA")
-    buf = io.BytesIO()
-    out_img.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
+    return _encode_portrait_png(out_img)
 
 
 def _detect_foreground_bbox(img: Image.Image) -> tuple[float, float, float, float]:
@@ -1397,19 +2178,100 @@ def _normalize_box_coords(raw_box: Any) -> tuple[float, float, float, float] | N
     return (x0, y0, x1, y1)
 
 
+@_serial_image_work
+def pad_portrait_canvas(data: bytes, boxes: dict | None) -> tuple[bytes, dict | None]:
+    """Keep the source pixels intact; only the gallery/focus coordinates move."""
+    with Image.open(io.BytesIO(data)) as image:
+        if image.mode != "RGBA":
+            return data, boxes
+        w, h = image.size
+        alpha = image.getchannel("A")
+        bounds = alpha.point(lambda a: 255 if a >= 16 else 0).getbbox()
+        if not bounds or alpha.getextrema()[0] == 255:
+            return data, boxes
+        del alpha
+        l, t, r, b = bounds
+        # A 6% safety floor, not a second 10% border on already well-framed art.
+        # Centered expansion keeps the aspect ratio to within one pixel.
+        scale = max(0, (6*w - 100*min(l, w-r))/(88*w), (6*h - 100*min(t, h-b))/(88*h))
+        if not scale:
+            return data, boxes
+        dx, dy = int(np.ceil(w*scale)), int(np.ceil(h*scale))
+        nw, nh = w+2*dx, h+2*dy
+        canvas = Image.new("RGBA", (nw, nh))
+        canvas.paste(image, (dx, dy))  # No mask: preserve even fractional alpha exactly.
+        encoded = _encode_portrait_png(canvas)
+        if len(encoded) > MAX_IMAGE_BYTES:
+            return data, boxes
+        mapped = {}
+        for key, value in (boxes or {}).items():
+            box = _normalize_box_coords(value)
+            if box:
+                x0, y0, x1, y1 = box
+                mapped[key] = [(x0*w+dx)/nw, (y0*h+dy)/nh, (x1*w+dx)/nw, (y1*h+dy)/nh]
+        return encoded, mapped
+
+
+def portrait_sizes(source: bytes, result: bytes = b"", crops=None) -> dict:
+    """Read headers only. Pixel dimensions are independent of provider quality labels."""
+    def size(data):
+        with Image.open(io.BytesIO(data)) as image:
+            return list(image.size)
+
+    info = {"source": size(source)}
+    if result:
+        info["result"] = size(result)
+        info["crops"] = {key: size(data) for key, data in (crops or {}).items()}
+    return info
+
+
+@_serial_image_work
+def restore_portrait_details(matte: bytes, filtered: bytes, boxes: dict) -> bytes:
+    """Feather the pre-denoise cutout back into the detected regions, never raw screen RGB."""
+    regions = []
+    for key, opacity in (("attire", 55), ("lower", 90), ("face", 185)):
+        box = _normalize_box_coords(boxes.get(key))
+        if box and (box[2]-box[0]) * (box[3]-box[1]) < .42:
+            regions.append((box, opacity))
+    if not regions or filtered is matte:
+        return filtered
+    with Image.open(io.BytesIO(matte)) as original, Image.open(io.BytesIO(filtered)) as result:
+        if original.size != result.size or original.mode != "RGBA" or result.mode != "RGBA":
+            return filtered
+        w, h = result.size
+        # Build the mask at quarter resolution; only process the occupied rectangle.
+        mask = Image.new("L", (max(1, w//4), max(1, h//4)))
+        draw = ImageDraw.Draw(mask)
+        for (l, t, r, b), value in regions:
+            x, y, right, bottom = int(l*mask.width), int(t*mask.height), int(r*mask.width), int(b*mask.height)
+            draw.rounded_rectangle((x, y, right, bottom), radius=min(right-x, bottom-y)//4, fill=value)
+        mask = mask.filter(ImageFilter.GaussianBlur(max(1, mask.height*.012)))
+        bounds = mask.getbbox()
+        if not bounds:
+            return filtered
+        rect = tuple(round(v*n/d) for v, n, d in zip(bounds, (w,h,w,h), mask.size*2))
+        patch = original.crop(rect)
+        weights = mask.crop(bounds).resize(patch.size, Image.Resampling.BILINEAR)
+        # Transparent and partially transparent pixels are already protected by L0.
+        weights.paste(0, mask=patch.getchannel("A").point(lambda a: 255 if a < 255 else 0))
+        result.paste(patch, rect, weights)
+        return _encode_portrait_png(result)
+
+
+# A bounded crop needs no FFT/model scratch space. Do not queue it behind another denoise.
+_CROP_LOCK = threading.Lock()
+
+
 def crop_portrait_detail_zones(
     portrait_bytes: bytes,
     boxes: dict[str, Any] | None = None,
 ) -> dict[str, bytes]:
     """Crop ``face``, ``attire``, ``lower`` square detail close-ups from a clean standing portrait."""
     out: dict[str, bytes] = {}
-    with Image.open(io.BytesIO(portrait_bytes)) as raw:
-        rgba = raw.convert("RGBA")
+    with _CROP_LOCK, Image.open(io.BytesIO(portrait_bytes)) as raw:
+        rgba = raw if raw.mode == "RGBA" else raw.convert("RGBA")
         w, h = rgba.size
         fx0, fy0, fx1, fy1 = _detect_foreground_bbox(rgba)
-        # Composite onto warm studio ivory backdrop so transparent cutouts yield clean detail cards
-        bg_canvas = Image.new("RGBA", (w, h), (*CANVAS_BG, 255))
-        img = Image.alpha_composite(bg_canvas, rgba).convert("RGB")
         fh = max(0.35, fy1 - fy0)
         fw = max(0.24, fx1 - fx0)
         fcx = (fx0 + fx1) * 0.5
@@ -1449,10 +2311,10 @@ def crop_portrait_detail_zones(
             cy = (py0 + py1) // 2
             sx0 = max(0, min(w - side, cx - side // 2))
             sy0 = max(0, min(h - side, cy - side // 2))
-            crop = img.crop((sx0, sy0, sx0 + side, sy0 + side))
-            buf = io.BytesIO()
-            crop.save(buf, format="PNG", optimize=True)
-            out[zone] = buf.getvalue()
+            region = rgba.crop((sx0, sy0, sx0 + side, sy0 + side))
+            crop = Image.new("RGB", region.size, CANVAS_BG)
+            crop.paste(region, mask=region.getchannel("A"))
+            out[zone] = _encode_portrait_png(crop)
     return out
 
 
@@ -1530,78 +2392,127 @@ def extract_dominant_color_family(image_bytes: bytes) -> tuple[str, str]:
 
 _CHROMA_PENALTY_MATRIX: dict[str, dict[str, int]] = {
     "magenta": {"purple": 100, "pink": 85, "red": 60, "blue": 10},
-    "green": {"green": 100, "blue": 30, "yellow": 18},
-    "red": {"red": 100, "orange": 75, "pink": 35, "brown": 25},
+    "green": {"green": 100, "blue": 3, "yellow": 12},
     "blue": {"blue": 100, "purple": 65, "green": 20},
 }
 
 _CHROMA_SPECS_ZH: dict[str, str] = {
     "green": "【抠像幕布底色要求】纯平均匀的亮翠绿幕背景（#00FF00），无阴影、无反光、无渐变。",
     "magenta": "【抠像幕布底色要求】纯平均匀的高饱和品红幕背景（#FF00FF），无阴影、无反光、无渐变。",
-    "red": "【抠像幕布底色要求】纯平均匀的高饱和正红幕背景（#FF0000），无阴影、无反光、无渐变。",
+    "neutral": "【纯净画室底色要求】浅中性灰白纯底（#EAEAEF）。",
     "blue": "【抠像幕布底色要求】纯平均匀的纯钴蓝幕背景（#0044FF），无阴影、无反光、无渐变。",
 }
 
-_APPEARANCE_COLOR_CUES: tuple[tuple[str, str], ...] = (
-    ("蓝发", "blue"),
-    ("深蓝", "blue"),
-    ("冰蓝", "blue"),
-    ("天蓝", "blue"),
-    ("雾蓝", "blue"),
-    ("蓝瞳", "blue"),
-    ("蓝眼", "blue"),
-    ("蓝眸", "blue"),
-    ("红发", "red"),
-    ("酒红", "red"),
-    ("绯红", "red"),
-    ("红瞳", "red"),
-    ("红眼", "red"),
-    ("绯瞳", "red"),
-    ("赤瞳", "red"),
-    ("粉发", "pink"),
-    ("樱粉", "pink"),
-    ("粉瞳", "pink"),
-    ("粉眼", "pink"),
-    ("粉眸", "pink"),
-    ("紫发", "purple"),
-    ("淡紫", "purple"),
-    ("浅紫", "purple"),
-    ("紫瞳", "purple"),
-    ("紫眼", "purple"),
-    ("紫眸", "purple"),
-    ("堇色", "purple"),
-    ("绿发", "green"),
-    ("翠绿", "green"),
-    ("绿瞳", "green"),
-    ("绿眼", "green"),
-    ("碧瞳", "green"),
-    ("翠瞳", "green"),
-)
+# Normalized 4:3 blocking sketches. The tall layer must cross the figure,
+# even when the visual weight of the scene is on one side.
+TRYON_LAYOUTS = {
+    "center": "中央高背",
+    "left": "左高右低",
+    "right": "右高左低",
+    "wrap": "两侧环抱",
+    "steps": "错层叠置",
+}
+
+
+@functools.lru_cache(maxsize=len(TRYON_LAYOUTS))
+def render_tryon_layout(layout: str, screen: str = "", *, surf: bool = False) -> bytes:
+    """Draw only depth and occupancy, never a palette, costume or face reference."""
+    if layout not in TRYON_LAYOUTS:
+        raise ValueError("Unknown portrait layout")
+    canvas = Image.new("L", (640, 480), 255)
+    draw = ImageDraw.Draw(canvas)
+    # All five silhouettes fit inside the same inset, with space above the head.
+    if layout in ("left", "right"):
+        ridge = [(112, 125), (145, 50), (249, 39), (431, 53), (467, 114), (475, 249)]
+    elif layout == "wrap":
+        ridge = [(105, 165), (146, 57), (260, 44), (381, 40), (487, 56), (530, 151)]
+    elif layout == "steps":
+        ridge = [(132, 185), (155, 185), (155, 56), (219, 56), (219, 40),
+                 (405, 40), (405, 56), (485, 56), (485, 178), (510, 178)]
+    else:
+        ridge = [(135, 165), (157, 57), (303, 39), (480, 54), (504, 136)]
+    draw.polygon([*ridge, (ridge[-1][0], 370), (ridge[0][0], 370)], fill=188)
+    # Show the whole top surface and rim, not a wall continuing off the page.
+    rim = [point for point in ridge if point[1] <= 60]
+    draw.polygon([*rim, *((x+4, y+13) for x, y in reversed(rim))], fill=225)
+    draw.line([(x+4, y+13) for x, y in rim], fill=145, width=4)
+    draw.polygon([(91, 363), (178, 323), (451, 319), (548, 368), (536, 412),
+                  (430, 437), (273, 445), (141, 426), (99, 404)], fill=133)
+    draw.polygon([(91, 363), (178, 310), (451, 310), (548, 368), (464, 403),
+                  (297, 420), (145, 399)], fill=216)
+    left, right = {"wrap": (140, 160), "steps": (212, 191), "left": (170, 268)}.get(layout, (224, 253))
+    for x, top in ((119, left), (436, right)):
+        draw.rounded_rectangle((x, top, x + 83, 360), radius=18, fill=151)
+        draw.rounded_rectangle((x + 31, top + 48, x + 103, 380), radius=14, fill=115)
+    # A continuous volume avoids imposing limb lengths, a waistline or a pose.
+    x = 299 if layout in ("left", "right") else 320
+    draw.rounded_rectangle((x-69, 102, x+69, 394), radius=62, fill=70)
+    if surf:
+        # Move the dock back, leaving visible water across the front and both sides.
+        # Keep roof clearance and the vertical proportions of the entire guide.
+        dock = canvas.resize((544, 408), Image.Resampling.LANCZOS)
+        canvas = Image.new("L", (640, 480), 255)
+        draw = ImageDraw.Draw(canvas)
+        draw.polygon([(67, 361), (113, 310), (285, 299), (532, 314), (574, 357),
+                      (560, 398), (508, 431), (402, 446), (293, 437), (204, 449),
+                      (100, 418)], fill=166)
+        draw.line([(86, 364), (133, 390), (207, 410), (305, 405), (394, 420),
+                   (488, 401), (549, 366)], fill=235, width=9)
+        canvas.paste(dock, (48, 7), dock.point(lambda v: 255 if v < 249 else 0))
+    if layout == "right":
+        canvas = canvas.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    buf = io.BytesIO()
+    # Match the outer negative space to the actual key; white for native alpha.
+    colors = {"green": "#00FF00", "magenta": "#FF00FF", "blue": "#0044FF", "neutral": "#EAEAEF"}
+    inset = Image.new("RGB", canvas.size, colors.get(screen, "white"))
+    preview = canvas.resize((608, 400), Image.Resampling.LANCZOS)
+    inset.paste(preview.convert("RGB"), (16, 40), preview.point(lambda v: 255 if v < 249 else 0))
+    inset.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def measure_screen_risks(references: Sequence[bytes]) -> dict[str, int]:
+    """Estimate color overlap on small previews; a large sheet must not drown out a face."""
+    risks = {"green": 0, "magenta": 0, "blue": 0}
+    for data in references:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                im.thumbnail((192, 192), Image.Resampling.BILINEAR)
+                rgba = im.convert("RGBA")
+                hsv = np.asarray(rgba.convert("RGB").convert("HSV"))
+                visible = np.asarray(rgba.getchannel("A")) >= 120
+        except (OSError, ValueError):
+            continue
+        h, sat, value = hsv.transpose(2, 0, 1)
+        hue = h.astype(np.float32) * (360 / 255)
+        colored = visible & (sat >= 38) & (value > 30)
+        total = max(1, np.count_nonzero(visible))
+        # Include violet ink on both sides of the blue/magenta boundary:
+        # even moderate spill shifts those strands into the keyer's rejection band.
+        for key, lo, hi in (("green", 83, 164), ("magenta", 242, 339), ("blue", 199, 274)):
+            overlap = colored & (hue >= lo) & (hue <= hi)
+            share = np.count_nonzero(overlap) / total
+            vivid = np.count_nonzero(overlap & (sat > 105)) / total
+            risks[key] = max(risks[key], min(100, int(share * 1600 + vivid * 3800)))
+    return risks
 
 
 def choose_optimal_chroma_screen(
     outfit_colors: Sequence[str] | set[str],
     profile_colors: Sequence[str] | set[str] = (),
-    appearance_text: str = "",
+    *, planned_screen: str = "", measured_risks: Mapping[str, int] | None = None,
 ) -> tuple[str, str]:
-    """Select the lowest-conflict chroma-key backdrop color from outfit + character appearance hues."""
-    all_colors = {str(c or "").strip().lower() for c in outfit_colors if str(c or "").strip()}
-    for c in profile_colors:
-        val = str(c or "").strip().lower()
-        if val:
-            all_colors.add(val)
-    text = str(appearance_text or "").lower()
-    for cue, fam in _APPEARANCE_COLOR_CUES:
-        if cue in text:
-            all_colors.add(fam)
-
-    best_key = "green"
-    best_score = 10**9
-    # Prefer green first when neutral (furthest from skin/pink/purple pupils), magenta/red when green/blue conflict
-    for idx, key in enumerate(("green", "magenta", "red", "blue")):
-        penalties = _CHROMA_PENALTY_MATRIX[key]
-        score = sum(penalties.get(c, 0) for c in all_colors) * 10 + idx
-        if score < best_score:
-            best_score = score
-            best_key = key
+    """Accept only supported planner choices. Fall back to measured color families, not prose."""
+    key = planned_screen.strip().lower() if isinstance(planned_screen, str) else ""
+    risk = measured_risks or {}
+    if key in _CHROMA_SPECS_ZH and risk.get(key, 0) < 60:
+        return key, _CHROMA_SPECS_ZH[key]
+    all_colors = {str(c).strip().lower() for c in (*outfit_colors, *profile_colors) if c}
+    # Red readily bleeds into skin, brown wood and dark violet hair. Keep it
+    # available for old images, but never request it for a new drawing.
+    scores = {key: risk.get(key, 0) + sum(_CHROMA_PENALTY_MATRIX[key].get(c, 0) for c in all_colors)
+              for key in ("green", "magenta", "blue")}
+    best_key = min(scores, key=scores.get)
+    if scores[best_key] >= 60:
+        best_key = "neutral"
     return best_key, _CHROMA_SPECS_ZH[best_key]

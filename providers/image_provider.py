@@ -26,11 +26,40 @@ _HTTP_IMG_RE = re.compile(r"https?://[^\s\"'<>)]+\.(?:png|jpg|jpeg|webp)(?:\?[^\
 
 _ASPECT_TO_OPENAI_SIZE = {
     "1:1": "1024x1024",
+    "2:3": "1024x1536",
     "3:4": "1024x1536",
     "4:3": "1536x1024",
     "9:16": "1024x1536",
     "16:9": "1536x1024",
 }
+
+# Multiples of 16, longest side <= 3840px, total pixels <= 8,294,400 (gpt-image-2.x / OpenAI Images spec)
+_ASPECT_TO_OPENAI_SIZE_2K = {
+    "1:1": "2048x2048",
+    "2:3": "1360x2048",
+    "3:4": "1536x2048",
+    "4:3": "2048x1536",
+    "9:16": "1152x2048",
+    "16:9": "2048x1152",
+}
+
+_ASPECT_TO_OPENAI_SIZE_4K = {
+    "1:1": "2880x2880",
+    "2:3": "2336x3504",
+    "3:4": "2480x3312",
+    "4:3": "3312x2480",
+    "9:16": "2160x3840",
+    "16:9": "3840x2160",
+}
+
+
+def _resolve_openai_size(aspect: str, resolution: str = "") -> str:
+    res = str(resolution or "").strip().upper()
+    if res == "4K":
+        return _ASPECT_TO_OPENAI_SIZE_4K.get(aspect, "2880x2880")
+    if res == "2K":
+        return _ASPECT_TO_OPENAI_SIZE_2K.get(aspect, "2048x2048")
+    return _ASPECT_TO_OPENAI_SIZE.get(aspect, "1024x1024")
 
 
 def mask_secret(secret: str) -> str:
@@ -62,10 +91,16 @@ class ProviderConfig:
     proxy: str = ""
     extra_headers: dict[str, str] = field(default_factory=dict)
     default_aspect: str = "3:4"
+    default_resolution: str = ""
     default_quality: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProviderConfig":
+        raw_res = str(data.get("default_resolution") or "").strip().upper()
+        raw_q = str(data.get("default_quality") or "").strip()
+        if not raw_res and raw_q.upper() in ("1K", "2K", "4K"):
+            raw_res = raw_q.upper()
+            raw_q = ""
         return cls(
             protocol=str(data.get("protocol") or "openai_chat_image").strip(),
             base_url=str(data.get("base_url") or "").strip().rstrip("/"),
@@ -79,7 +114,8 @@ class ProviderConfig:
                 if str(k).strip()
             },
             default_aspect=str(data.get("default_aspect") or "3:4").strip() or "3:4",
-            default_quality=str(data.get("default_quality") or "").strip(),
+            default_resolution=raw_res if raw_res in ("1K", "2K", "4K") else "",
+            default_quality=raw_q,
         )
 
 
@@ -99,7 +135,9 @@ class ImageGenRequest:
     prompt: str
     negative_prompt: str = ""
     aspect_ratio: str = "3:4"
+    resolution: str = ""
     quality: str = ""
+    transparent_bg: bool = False
     references: list[ImageReference] = field(default_factory=list)
 
 
@@ -107,21 +145,32 @@ def _normalize_gemini_image_size(raw: str) -> str:
     val = str(raw or "").strip().upper()
     if val in ("1K", "2K", "4K"):
         return val
-    if val in ("HD", "HIGH"):
+    if val in ("HD", "HIGH", "XHIGH", "MAX"):
         return "2K"
     if val in ("STANDARD", "MEDIUM", "LOW"):
         return "1K"
     return ""
 
 
-def _normalize_openai_quality(raw: str) -> str:
+def _normalize_openai_quality(raw: str, model: str = "") -> str:
+    """Normalize quality value according to OpenAI Images model family (dall-e vs gpt-image)."""
     val = str(raw or "").strip().lower()
-    if val in ("standard", "hd", "low", "medium", "high", "auto"):
+    if not val:
+        return ""
+    is_dalle = "dall-e" in str(model or "").strip().lower()
+    if is_dalle:
+        if val in ("hd", "high", "xhigh", "max", "2k", "4k"):
+            return "hd"
+        if val in ("standard", "medium", "low", "1k"):
+            return "standard"
+        return ""
+    # Modern OpenAI Images models (gpt-image-1 / gpt-image-1.5 / gpt-image-2.6 / compatible relays)
+    if val in ("auto", "low", "medium", "high", "xhigh", "max"):
         return val
-    if val == "1k":
-        return "standard"
-    if val in ("2k", "4k"):
-        return "hd"
+    if val in ("hd", "2k", "4k"):
+        return "high"
+    if val in ("standard", "1k"):
+        return "medium"
     return ""
 
 
@@ -133,6 +182,7 @@ class ImageGenResult:
     text: str = ""
     error: str = ""
     provider_label: str = ""
+    request_info: dict = field(default_factory=dict)
 
 
 def _normalize_openai_endpoint(base_url: str, suffix: str) -> str:
@@ -197,11 +247,28 @@ class RelayImageProvider:
 
         async with self._sem:
             proto = self.config.protocol
+            resolution = (req.resolution or self.config.default_resolution or "").strip().upper()
+            quality = req.quality or self.config.default_quality
             if proto == "openai_images":
-                return await self._gen_openai_images(req)
-            if proto == "gemini_native":
-                return await self._gen_gemini_native(req)
-            return await self._gen_openai_chat(req)
+                result = await self._gen_openai_images(req)
+                resolution, quality, size = self._image_options(req)
+            else:
+                size = ""
+                if proto == "gemini_native":
+                    result = await self._gen_gemini_native(req)
+                    resolution = _normalize_gemini_image_size(resolution or quality)
+                else:
+                    result = await self._gen_openai_chat(req)
+            result.request_info = {"protocol": proto, "resolution": resolution, "quality": quality, "size": size}
+            return result
+
+    def _image_options(self, req: ImageGenRequest) -> tuple[str, str, str]:
+        resolution = (req.resolution or self.config.default_resolution or "").strip().upper()
+        quality = (req.quality or self.config.default_quality or "").strip()
+        if not resolution and quality.upper() in ("1K", "2K", "4K"):
+            resolution = quality.upper()
+        size = _resolve_openai_size(req.aspect_ratio or self.config.default_aspect, resolution)
+        return resolution, _normalize_openai_quality(quality, self.config.model), size
 
     async def health_check(self) -> tuple[bool, str]:
         """Lightweight connectivity check against models endpoint or minimal generation."""
@@ -400,10 +467,7 @@ class RelayImageProvider:
 
     async def _gen_openai_images(self, req: ImageGenRequest) -> ImageGenResult:
         prompt_text = self._assemble_prompt(req)
-        aspect = req.aspect_ratio or self.config.default_aspect
-        eff_q = str(req.quality or self.config.default_quality or "").strip()
-        openai_q = _normalize_openai_quality(eff_q)
-        size = _ASPECT_TO_OPENAI_SIZE.get(aspect, "1024x1024")
+        _, openai_q, size = self._image_options(req)
         timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
         proxy = self.config.proxy or None
 
@@ -417,6 +481,9 @@ class RelayImageProvider:
                     form.add_field("size", size)
                     if openai_q:
                         form.add_field("quality", openai_q)
+                    if req.transparent_bg:
+                        form.add_field("background", "transparent")
+                        form.add_field("output_format", "png")
                     for idx, ref in enumerate(req.references):
                         ext = "png" if "png" in ref.mime else "jpg"
                         form.add_field(
@@ -437,6 +504,9 @@ class RelayImageProvider:
                     }
                     if openai_q:
                         payload["quality"] = openai_q
+                    if req.transparent_bg:
+                        payload["background"] = "transparent"
+                        payload["output_format"] = "png"
                     headers = {
                         "Authorization": f"Bearer {self.config.api_key}",
                         "Content-Type": "application/json",
@@ -447,9 +517,14 @@ class RelayImageProvider:
                 async with resp_ctx as resp:
                     raw_text = await resp.text()
                     if resp.status >= 400:
+                        hint = (
+                            "（当前渠道可能不支持原生透明参数 background=transparent，请前往「立绘与画质 → 抠图引擎」更换为其他抠图方式）"
+                            if req.transparent_bg
+                            else ""
+                        )
                         return ImageGenResult(
                             ok=False,
-                            error=f"Images 接口失败（HTTP {resp.status}）：{raw_text[:220]}",
+                            error=f"Images 接口失败（HTTP {resp.status}）{hint}：{raw_text[:220]}",
                             provider_label=self.config.model,
                         )
                     data = json.loads(raw_text)
@@ -498,7 +573,9 @@ class RelayImageProvider:
         parts.append({"text": self._assemble_prompt(req)})
 
         aspect = req.aspect_ratio or self.config.default_aspect
-        gemini_size = _normalize_gemini_image_size(req.quality or self.config.default_quality)
+        gemini_size = _normalize_gemini_image_size(
+            req.resolution or self.config.default_resolution or req.quality or self.config.default_quality
+        )
         image_cfg: dict[str, Any] = {"aspectRatio": aspect}
         if gemini_size:
             image_cfg["imageSize"] = gemini_size
@@ -564,7 +641,10 @@ class RelayImageProvider:
         aspect = str(req.aspect_ratio or "").strip()
         if aspect:
             lines.append(f"推荐画面比例：{aspect}。")
+        eff_res = str(req.resolution or self.config.default_resolution or "").strip()
         eff_q = str(req.quality or self.config.default_quality or "").strip()
+        if eff_res:
+            lines.append(f"输出分辨率档位：{eff_res}。")
         if eff_q:
             lines.append(f"输出画质精度：{eff_q}。")
         if req.negative_prompt:

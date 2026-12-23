@@ -1,3 +1,12 @@
+function denoiseHint(level) {
+  if (level === "off") return "去噪已关闭，保留原图质感。";
+  const samples = ui.tasks.denoiseSamples?.[level] || [];
+  if (!samples.length) return "当前强度还没有本机实测。处理耗时受分辨率和系统负载影响，完成后显示实际用时。";
+  const [seconds, wait] = samples[samples.length - 1];
+  const mean = samples.reduce((total, row) => total + row[0], 0) / samples.length;
+  return `本机当前强度 · 上次处理 ${seconds.toFixed(1)} 秒，另排队 ${wait.toFixed(1)} 秒。最近 ${samples.length} 张平均处理 ${mean.toFixed(1)} 秒（不含排队）。`;
+}
+
 /* View 5 (Settings Summary) & Focused Studio Modals */
 
 /* ---------------- View 5: Settings Summary Cards + Focused Edit Modals ---------------- */
@@ -36,9 +45,10 @@ function renderSettingsView() {
     visionSummary = `自定义 · ${visionCfg.model}`;
   }
 
-  const primaryThumb = p.primary_ref_media_id
-    ? `<img data-media-id="${escapeHtml(p.primary_ref_media_id)}" data-sw-thumb-px="180" data-zoom-media="${escapeHtml(p.primary_ref_media_id)}" title="点击放大查看人物参考图" style="width:52px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--hairline);" alt="主参考图" />`
-    : "";
+  const primaryPair = p.headshots?.[p.primary_ref_media_id];
+  const primaryThumb = p.primary_ref_media_id ? `<div style="display:flex;gap:5px;">
+    ${[p.primary_ref_media_id, primaryPair].filter(Boolean).map((mid, i) => `<img data-media-id="${escapeHtml(mid)}" data-sw-thumb-px="180" data-zoom-media="${escapeHtml(mid)}" style="width:${i || !primaryPair ? 52 : 84}px;height:52px;object-fit:contain;border-radius:6px;border:1px solid var(--hairline);" alt="${i ? '正面头肩图' : '主参考图'}" />`).join("")}
+  </div>` : "";
 
   const enabledPresetNames = Object.entries((s.photo_presets || ui.schema.photo_modes || {}))
     .filter(([, v]) => v && v.enabled !== false)
@@ -66,7 +76,7 @@ function renderSettingsView() {
         <div class="summary-kv-list">
           <div class="summary-kv-row"><span class="summary-kv-key">档案名称</span><span class="summary-kv-val">${escapeHtml(p.name || "默认形象档案")}（共 ${(ui.profiles || [p]).length} 套）</span></div>
           <div class="summary-kv-row"><span class="summary-kv-key">画风与性别</span><span class="summary-kv-val">${p.art_style === "realistic" ? "三次元写实" : "二次元插画"} · ${p.gender === "male" ? "成年男性" : "成年女性"}</span></div>
-          <div class="summary-kv-row"><span class="summary-kv-key">参考图片</span><span class="summary-kv-val tabular">${(p.ref_media_ids || []).length} 张</span></div>
+          <div class="summary-kv-row"><span class="summary-kv-key">参考图片</span><span class="summary-kv-val tabular">${(p.ref_media_ids || []).length} / 3 组${primaryPair ? " · 主图已配对" : ""}</span></div>
           <div class="summary-kv-row"><span class="summary-kv-key">外貌设定</span><span class="summary-kv-val" title="${escapeHtml(p.appearance_text || "")}">${escapeHtml(p.appearance_text || "尚未填写")}</span></div>
         </div>
         <div class="summary-actions">
@@ -114,7 +124,7 @@ function renderSettingsView() {
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <div>
             <p class="eyebrow">04 · POLICY &amp; SECURITY</p>
-            <h3 class="serif-title" style="font-size:23px;">日常策略、联动与安全</h3>
+            <h3 class="serif-title" style="font-size:23px;">衣橱偏好与联动</h3>
           </div>
           <span class="status-pill ${linked ? "status-linked" : "status-muted"}">${linked ? "SOLIS 已联动" : "独立模式"}</span>
         </div>
@@ -126,9 +136,10 @@ function renderSettingsView() {
           <div class="summary-kv-row"><span class="summary-kv-key">SOLIS 联动细节</span><span class="summary-kv-val">${linked ? `槽位${solisCfg.sync_outfit_slot !== false ? "开" : "关"} · 天气${solisCfg.weather_aware !== false ? "开" : "关"} · 门禁${solisCfg.scene_aware !== false ? "开" : "关"}` : "等待宿主连接"}</span></div>
         </div>
         <div class="summary-actions">
-          <button class="btn btn-primary" id="btn-open-policy-modal" type="button">调整策略与安全</button>
+          <button class="btn btn-primary" id="btn-open-policy-modal" type="button">衣橱偏好设置</button>
+          <button class="btn btn-accent" id="btn-open-portrait-settings" type="button">立绘与画质</button>
           <button class="btn" id="btn-open-slots-modal" type="button">管理服装部位</button>
-          <button class="btn" id="btn-cleanup-media" type="button">清理未引用缓存</button>
+          <button class="btn" id="btn-cleanup-media" type="button">清理未引用图片</button>
         </div>
       </section>
     </div>
@@ -157,11 +168,13 @@ function openProfileModal() {
     ? orderedRefs
         .map((mid, idx) => {
           const isPrimary = mid === p.primary_ref_media_id || (idx === 0 && !p.primary_ref_media_id);
-          return `<div class="ref-thumb-item ${isPrimary ? "primary" : ""}">
+          const face = p.headshots?.[mid];
+          return `<div class="ref-thumb-item ${isPrimary ? "primary" : ""} ${face ? "paired" : ""}">
             <img data-media-id="${escapeHtml(mid)}" data-sw-thumb-px="280" data-zoom-media="${escapeHtml(mid)}" title="点击放大查看参考原图" alt="人物参考图" />
+            ${face ? `<img data-media-id="${escapeHtml(face)}" data-sw-thumb-px="280" data-zoom-media="${escapeHtml(face)}" title="点击放大查看正面头肩图" alt="正面头肩图" />` : ''}
             <div class="ref-thumb-actions">
               <button type="button" data-set-primary-ref="${escapeHtml(mid)}">${isPrimary ? "主参考 · #1" : "设为主图"}</button>
-              <button type="button" data-del-ref="${escapeHtml(mid)}">移除</button>
+              <button type="button" data-del-ref="${escapeHtml(mid)}">${face ? "移除整组" : "移除"}</button>
             </div>
           </div>`;
         })
@@ -215,13 +228,13 @@ function openProfileModal() {
         <select id="prof-gender">${genderOpts}</select>
       </div>
     </div>
-    <p class="field-hint" style="margin-top:-6px;margin-bottom:14px;">默认不向生图提示词强加额外合规或画风锚点，按参考图与外貌描述原样生成；如需启用合规锚点或敏感词替换，可在「调整策略与安全」中手动开启。</p>
+    <p class="field-hint" style="margin-top:-6px;margin-bottom:14px;">默认不向生图提示词强加额外合规或画风锚点，按参考图与外貌描述原样生成；如需启用合规锚点或敏感词替换，可在「衣橱偏好设置」中手动开启。</p>
     <div class="field-group">
-      <label class="field-label">人物参考图库（最多保留 3 张）</label>
+      <label class="field-label">人物参考图库（最多 3 组，配对图片可分别放大）</label>
       <div class="ref-thumbs-row">${refThumbsHtml}</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button class="btn btn-sm" id="btn-upload-ref-img" type="button">上传人物参考图</button>
-        <button class="btn btn-sm btn-primary" id="btn-open-turnaround-modal" type="button" title="打开四视图工作台，独立上传参考图或填写补充细节文案">生成角色四视图</button>
+        <button class="btn btn-sm btn-primary" id="btn-open-turnaround-modal" type="button" title="打开四视图工作台，独立上传参考图或填写补充细节文案">生成四视图与头肩图</button>
         <button class="btn btn-sm btn-accent" id="btn-infer-appearance" type="button">根据参考图反推外貌描述</button>
       </div>
     </div>
@@ -262,7 +275,7 @@ function openTurnaroundModal() {
     const replaceGridHtml = isFull
       ? `
         <div class="field-group" style="margin-top:14px;">
-          <label class="field-label">当前图库已满 3 张，请选择需要替换的位置</label>
+          <label class="field-label">当前图库已满 3 组，请选择要替换的一组（含配对头肩图）</label>
           <div class="ta-replace-grid">
             ${orderedProfRefs
               .map((mid, idx) => {
@@ -284,24 +297,28 @@ function openTurnaroundModal() {
         </div>`
       : `
         <div class="field-group" style="margin-top:14px;">
-          <p class="field-hint" style="margin:0;">当前图库已存放 ${orderedProfRefs.length}/3 张参考图，确认后可直接加入图库，不会覆盖已有图片。</p>
+          <p class="field-hint" style="margin:0;">当前图库已存放 ${orderedProfRefs.length}/3 组参考图，确认后可直接加入图库，不会覆盖已有图片。</p>
         </div>`;
 
     openModal(`
       <div class="modal-header">
         <div>
           <p class="eyebrow">TURNAROUND STUDIO · PREVIEW</p>
-          <h3 class="serif-title" style="font-size:24px;">四视图生成结果</h3>
+          <h3 class="serif-title" style="font-size:24px;">角色参考图预览</h3>
         </div>
         <button class="modal-close" id="btn-modal-close" type="button">✕</button>
       </div>
 
+      <div style="display:grid;gap:10px;grid-template-columns:${draft.headshotId ? 'minmax(0, 16fr) minmax(0, 9fr)' : '1fr'};">
       <div class="ta-result-preview">
         <img data-media-id="${escapeHtml(draft.resultMediaId)}" data-sw-thumb-px="0" data-zoom-media="${escapeHtml(draft.resultMediaId)}" title="点击放大查看四视图原图" alt="生成的角色四视图" />
       </div>
-
+      ${draft.headshotId ? `<div class="ta-result-preview"><img data-media-id="${escapeHtml(draft.headshotId)}" data-sw-thumb-px="0" data-zoom-media="${escapeHtml(draft.headshotId)}" alt="正面头肩图" /></div>` : ''}
+      </div>
+      ${draft.headshotId ? `<label class="check-row" style="margin-top:12px;"><input id="ta-pair" type="checkbox" ${draft.pair !== false ? 'checked' : ''} />配对保存头肩图（主参考图生效时优先用于五官与发丝，不额外占图库名额）</label>` : '<p class="field-hint">本次仅生成四视图，可单独下载或入库。</p>'}
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">
-        <button class="btn btn-sm" id="btn-ta-download" type="button">下载保存原图</button>
+        <button class="btn btn-sm" id="btn-ta-download" type="button">下载四视图</button>
+        ${draft.headshotId ? '<button class="btn btn-sm" id="btn-ta-download-headshot" type="button">下载正面头肩图</button>' : ''}
         <button class="btn btn-sm btn-ghost" id="btn-ta-back-edit" type="button">返回调整并重新生成</button>
       </div>
 
@@ -379,7 +396,7 @@ function openTurnaroundModal() {
     <div class="modal-header">
       <div>
         <p class="eyebrow">TURNAROUND STUDIO</p>
-        <h3 class="serif-title" style="font-size:24px;">生成角色四视图</h3>
+        <h3 class="serif-title" style="font-size:24px;">生成四视图与正面头肩图</h3>
       </div>
       <button class="modal-close" id="btn-modal-close" type="button">✕</button>
     </div>
@@ -403,11 +420,11 @@ function openTurnaroundModal() {
         ${p.appearance_text ? `<button class="btn btn-sm btn-ghost" id="btn-ta-fill-desc" type="button">代入角色外貌描述</button>` : ""}
       </div>
       <textarea id="ta-prompt" rows="4" placeholder="可单独填写人设外貌，也可配合参考图补充不易察觉的细节（如：右大腿外侧有淡蓝色月牙纹案、背面长发编有细麻花辫、保留原图画风等）。">${escapeHtml(draft.prompt || "")}</textarea>
-      <p class="field-hint" style="margin-top:6px;">参考图与文案可任填其一或同时填写；您在此填写的内容将作为最高优先级用户提示，若与默认规范冲突一律以您的提示为准。生成完成后由您决定下载保存或加入/替换角色图库。</p>
+      <p class="field-hint" style="margin-top:6px;">将分别请求两次生图，可能分别计费。上传原图时共用原稿；仅填文字时先绘制四视图，再据此绘制头肩图。两图配对只占一个图库名额。<br>参考图与文案可任填其一或同时填写；您在此填写的内容将作为最高优先级用户提示，若与默认规范冲突一律以您的提示为准。生成完成后由您决定下载保存或加入/替换角色图库。</p>
     </div>
   `, `
     <button class="btn btn-ghost" id="btn-ta-back-profile" type="button">返回角色设置</button>
-    <button class="btn btn-primary" id="btn-ta-generate" type="button">开始生成角色四视图</button>
+    <button class="btn btn-primary" id="btn-ta-generate" type="button">开始生成两张参考图</button>
   `);
   bindLazyImages($("modal-body"));
 }
@@ -428,15 +445,25 @@ function buildPhotoPoolCardHtml(cfg, idx, total) {
     .join("");
   const datalistId = `dl-photo-models-${idx}`;
   const datalistOpts = modelChoices.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+  const resolutionList = (ui.schema.image_resolutions && ui.schema.image_resolutions.length)
+    ? ui.schema.image_resolutions
+    : [
+        { key: "", label: "自动 / 默认" },
+        { key: "1K", label: "1K（标准）" },
+        { key: "2K", label: "2K（高清）" },
+        { key: "4K", label: "4K（超清）" },
+      ];
   const qualityList = (ui.schema.image_qualities && ui.schema.image_qualities.length)
     ? ui.schema.image_qualities
     : [
         { key: "", label: "自动 / 默认" },
-        { key: "1K", label: "标准画质（1K）" },
-        { key: "2K", label: "高清画质（2K）" },
-        { key: "4K", label: "超清画质（4K）" },
-        { key: "standard", label: "Standard（标准）" },
-        { key: "hd", label: "HD（高清）" },
+        { key: "low", label: "Low（快速）" },
+        { key: "medium", label: "Medium（均衡）" },
+        { key: "high", label: "High（高精）" },
+        { key: "xhigh", label: "XHigh（超高精）" },
+        { key: "max", label: "Max（极致）" },
+        { key: "standard", label: "Standard（旧版标准）" },
+        { key: "hd", label: "HD（旧版高清）" },
       ];
   const enabled = cfg.enabled !== false;
   return `
@@ -485,7 +512,7 @@ function buildPhotoPoolCardHtml(cfg, idx, total) {
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 165px 96px;gap:10px;">
+      <div style="display:grid;grid-template-columns:1fr 125px 140px 88px;gap:10px;">
         <div class="field-group" style="margin-bottom:0;">
           <label class="field-label">生图模型（下拉快速填入或手工输入）</label>
           <div style="display:flex;gap:6px;margin-bottom:6px;">
@@ -496,7 +523,13 @@ function buildPhotoPoolCardHtml(cfg, idx, total) {
           <datalist id="${datalistId}">${datalistOpts}</datalist>
         </div>
         <div class="field-group" style="margin-bottom:0;">
-          <label class="field-label">默认出图质量</label>
+          <label class="field-label">默认分辨率</label>
+          <select class="prov-item-resolution">
+            ${resolutionList.map((r) => `<option value="${escapeHtml(r.key)}" ${(cfg.default_resolution || "") === r.key ? "selected" : ""}>${escapeHtml(r.label)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field-group" style="margin-bottom:0;">
+          <label class="field-label">默认渲染画质</label>
           <select class="prov-item-quality">
             ${qualityList.map((q) => `<option value="${escapeHtml(q.key)}" ${(cfg.default_quality || "") === q.key ? "selected" : ""}>${escapeHtml(q.label)}</option>`).join("")}
           </select>
@@ -525,6 +558,7 @@ function openProvidersModal(preserveDraft = false) {
       api_key: item.api_key || "",
       api_key_configured: Boolean(item.api_key_configured),
       model: item.model || "",
+      default_resolution: item.default_resolution || "",
       default_quality: item.default_quality || "",
       timeout_seconds: item.timeout_seconds || 120,
       proxy: item.proxy || "",
@@ -632,18 +666,29 @@ function buildPresetCardHtml(m, cfg) {
   const aspectList = (ui.schema.image_aspects && ui.schema.image_aspects.length)
     ? ui.schema.image_aspects
     : ["1:1", "2:3", "3:4", "4:3", "9:16", "16:9"];
-  const qualityList = (ui.schema.image_qualities && ui.schema.image_qualities.length)
-    ? ui.schema.image_qualities
+  const resolutionList = (ui.schema.image_resolutions && ui.schema.image_resolutions.length)
+    ? ui.schema.image_resolutions
     : [
-        { key: "", label: "跟随供应商默认" },
+        { key: "", label: "跟随默认" },
         { key: "1K", label: "1K" },
         { key: "2K", label: "2K" },
         { key: "4K", label: "4K" },
+      ];
+  const qualityList = (ui.schema.image_qualities && ui.schema.image_qualities.length)
+    ? ui.schema.image_qualities
+    : [
+        { key: "", label: "跟随默认" },
+        { key: "low", label: "Low" },
+        { key: "medium", label: "Medium" },
+        { key: "high", label: "High" },
+        { key: "xhigh", label: "XHigh" },
+        { key: "max", label: "Max" },
         { key: "standard", label: "Standard" },
         { key: "hd", label: "HD" },
       ];
   const isBuiltin = BUILTIN_PRESET_KEYS.includes(m) || Boolean(cfg.builtin);
   const label = cfg.label || (ui.schema.photo_modes[m] || {}).label || m;
+  const curRes = cfg.resolution || "";
   const curQ = cfg.quality || "";
   const isEnabled = cfg.enabled !== false;
   return `
@@ -661,12 +706,15 @@ function buildPresetCardHtml(m, cfg) {
                  <span style="font-size:11px;color:var(--ink-muted);font-family:var(--font-mono);">${escapeHtml(m)}</span>`
           }
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <select class="preset-aspect" data-preset="${escapeHtml(m)}" style="width:105px;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select class="preset-aspect" data-preset="${escapeHtml(m)}" style="width:102px;">
             ${aspectList.map((ar) => `<option value="${ar}" ${(cfg.aspect_ratio || "3:4") === ar ? "selected" : ""}>比例 ${ar}</option>`).join("")}
           </select>
-          <select class="preset-quality" data-preset="${escapeHtml(m)}" style="width:145px;">
-            ${qualityList.map((q) => `<option value="${escapeHtml(q.key)}" ${curQ === q.key ? "selected" : ""}>质量：${escapeHtml(q.key ? q.label : "跟随默认")}</option>`).join("")}
+          <select class="preset-resolution" data-preset="${escapeHtml(m)}" style="width:128px;">
+            ${resolutionList.map((r) => `<option value="${escapeHtml(r.key)}" ${curRes === r.key ? "selected" : ""}>分辨率：${escapeHtml(r.key ? r.label : "跟随默认")}</option>`).join("")}
+          </select>
+          <select class="preset-quality" data-preset="${escapeHtml(m)}" style="width:142px;">
+            ${qualityList.map((q) => `<option value="${escapeHtml(q.key)}" ${curQ === q.key ? "selected" : ""}>画质：${escapeHtml(q.key ? q.label : "跟随默认")}</option>`).join("")}
           </select>
           ${isBuiltin ? "" : `<button class="btn btn-sm btn-ghost" style="color:var(--accent-crimson);" data-del-preset="${escapeHtml(m)}" type="button">删除</button>`}
         </div>
@@ -700,13 +748,23 @@ function openPresetsModal(useExistingDraft = false) {
   const aspectList = (ui.schema.image_aspects && ui.schema.image_aspects.length)
     ? ui.schema.image_aspects
     : ["1:1", "2:3", "3:4", "4:3", "9:16", "16:9"];
-  const qualityList = (ui.schema.image_qualities && ui.schema.image_qualities.length)
-    ? ui.schema.image_qualities
+  const resolutionList = (ui.schema.image_resolutions && ui.schema.image_resolutions.length)
+    ? ui.schema.image_resolutions
     : [
-        { key: "", label: "跟随供应商默认" },
+        { key: "", label: "跟随默认" },
         { key: "1K", label: "1K" },
         { key: "2K", label: "2K" },
         { key: "4K", label: "4K" },
+      ];
+  const qualityList = (ui.schema.image_qualities && ui.schema.image_qualities.length)
+    ? ui.schema.image_qualities
+    : [
+        { key: "", label: "跟随默认" },
+        { key: "low", label: "Low" },
+        { key: "medium", label: "Medium" },
+        { key: "high", label: "High" },
+        { key: "xhigh", label: "XHigh" },
+        { key: "max", label: "Max" },
         { key: "standard", label: "Standard" },
         { key: "hd", label: "HD" },
       ];
@@ -727,11 +785,12 @@ function openPresetsModal(useExistingDraft = false) {
 
     <div style="padding:14px;border:1px dashed var(--hairline-strong);border-radius:var(--radius-md);background:var(--bg-studio);margin-bottom:16px;">
       <p class="field-label" style="margin-bottom:10px;">新增自定义摄影动作模板</p>
-      <div style="display:grid;grid-template-columns:1fr 1fr 110px 140px;gap:8px;margin-bottom:8px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 102px 124px 136px;gap:8px;margin-bottom:8px;">
         <input id="new-preset-label" type="text" placeholder="动作名称（如：对镜OOTD）" />
         <input id="new-preset-key" type="text" placeholder="英文标识（选填，如 mirror_ootd）" style="font-family:var(--font-mono);font-size:12px;" />
         <select id="new-preset-aspect">${aspectList.map((ar) => `<option value="${ar}" ${ar === "3:4" ? "selected" : ""}>比例 ${ar}</option>`).join("")}</select>
-        <select id="new-preset-quality">${qualityList.map((q) => `<option value="${escapeHtml(q.key)}">质量：${escapeHtml(q.key ? q.label : "跟随默认")}</option>`).join("")}</select>
+        <select id="new-preset-resolution">${resolutionList.map((r) => `<option value="${escapeHtml(r.key)}">分辨率：${escapeHtml(r.key ? r.label : "跟随默认")}</option>`).join("")}</select>
+        <select id="new-preset-quality">${qualityList.map((q) => `<option value="${escapeHtml(q.key)}">画质：${escapeHtml(q.key ? q.label : "跟随默认")}</option>`).join("")}</select>
       </div>
       <textarea id="new-preset-prompt" rows="2" placeholder="输入生图系统提示词（例如：以自然落地全身镜OOTD视角拍摄…）"></textarea>
       <input id="new-preset-desc" type="text" style="margin-top:8px;" placeholder="给角色大模型的行动说明（例如：站在穿衣镜前想给对方展示今日全身搭配时用…）" />
@@ -783,7 +842,7 @@ function openTestShootModal() {
   `);
 }
 
-function openPolicySecurityModal() {
+function openPolicySecurityModal(initialPage = "daily") {
   const s = ui.settings || {};
   const dailyCfg = s.daily_outfit || {};
   const solisCfg = s.solis_sync || {};
@@ -828,13 +887,18 @@ function openPolicySecurityModal() {
   openModal(`
     <div class="modal-header">
       <div>
-        <p class="eyebrow">DAILY POLICY, SOLIS SYNC &amp; SECURITY</p>
-        <h3 class="serif-title" style="font-size:26px;">调整每日策略、指令与安全</h3>
+        <p class="eyebrow">WARDROBE PREFERENCES</p>
+        <h3 class="serif-title" style="font-size:26px;">衣橱偏好设置</h3>
       </div>
       <button class="modal-close" id="btn-modal-close" type="button">✕</button>
     </div>
 
-    <div style="display:grid;grid-template-columns:1fr 130px;gap:12px;">
+    <nav class="policy-nav" aria-label="设置分类">
+      ${[["daily", "日常穿搭"], ["portrait", "立绘与画质"], ["archive", "相册与署名"],
+         ["chat", "对话与指令"], ["solis", "SOLIS 联动"], ["security", "安全与访问"]]
+        .map(([key, label]) => `<button type="button" class="btn btn-sm" data-policy-page="${key}" aria-pressed="${key === initialPage}">${label}</button>`).join("")}
+    </nav>
+    <section class="policy-panel" data-policy-panel="daily" ${initialPage === "daily" ? "" : "hidden"}>
       <div class="field-group">
         <label class="field-label" for="cfg-daily-trigger">每日穿搭触发方式</label>
         <select id="cfg-daily-trigger">
@@ -842,12 +906,7 @@ function openPolicySecurityModal() {
           <option value="scheduled" ${dailyCfg.trigger_mode === "scheduled" ? "selected" : ""}>独立定时自动刷新（未联动 SOLIS 时生效）</option>
         </select>
       </div>
-      <div class="field-group">
-        <label class="field-label" for="cfg-max-concurrency">生图并发上限</label>
-        <input id="cfg-max-concurrency" type="number" min="1" max="8" value="${runtimeCfg.max_concurrency || 2}" />
-      </div>
-    </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr 120px 130px;gap:12px;">
+    <div class="policy-grid">
       <div class="field-group">
         <label class="field-label" for="cfg-daily-time">独立定时刷新时刻</label>
         <input id="cfg-daily-time" type="time" value="${escapeHtml(dailyCfg.schedule_time || "07:30")}" />
@@ -855,14 +914,6 @@ function openPolicySecurityModal() {
       <div class="field-group">
         <label class="field-label" for="cfg-daily-repeat">防撞衫间隔（天）</label>
         <input id="cfg-daily-repeat" type="number" min="0" max="30" value="${dailyCfg.avoid_repeat_days ?? 3}" />
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="cfg-max-photos">影像留存上限</label>
-        <input id="cfg-max-photos" type="number" min="1" max="10000" value="${runtimeCfg.max_photos ?? 500}" />
-      </div>
-      <div class="field-group">
-        <label class="field-label" for="cfg-archive-days">归档保留（天）</label>
-        <input id="cfg-archive-days" type="number" min="1" max="365" value="${runtimeCfg.archive_retention_days ?? 14}" />
       </div>
     </div>
     <div class="field-group">
@@ -872,74 +923,84 @@ function openPolicySecurityModal() {
       </label>
     </div>
 
-    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
-    <div style="display:grid;grid-template-columns:1fr;gap:10px;margin-bottom:12px;">
-      <div class="field-group" style="margin:0;">
-        <label class="field-label" for="cfg-card-author">卡片默认作者署名（最多 ${Number((ui.schema && ui.schema.max_author_len) || 20)} 字，导出与导入超出自动截断）</label>
-        <input id="cfg-card-author" type="text" maxlength="${Number((ui.schema && ui.schema.max_author_len) || 20)}" placeholder="例如：你的设计师署名" value="${escapeHtml(((s.card || {}).author_name) || "")}" />
-      </div>
-      <label class="check-row">
-        <input id="cfg-card-show-badge" type="checkbox" ${(s.card || {}).show_author_badge !== false ? "checked" : ""} />
-        <span>在衣橱典藏图片右下角显示作者徽章</span>
-      </label>
-    </div>
-
-    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    </section>
+    <section class="policy-panel" data-policy-panel="portrait" ${initialPage === "portrait" ? "" : "hidden"}>
     ${(() => {
       const cutCfg = s.portrait_cutout || {};
-      const cutMode = ["rembg", "remote"].includes(cutCfg.mode) ? cutCfg.mode : "chroma";
-      const rembgModel = cutCfg.rembg_model || "isnet-anime";
+      const cutMode = ["rembg", "remote", "native_transparent"].includes(cutCfg.mode) ? cutCfg.mode : "chroma";
+      const rembgModel = "birefnet-general-lite";
       const remProto = cutCfg.remote_protocol || "rembg_http";
-      const rStat = (ui.schema && ui.schema.rembg_status) || {};
+      const rMap = (ui.schema && ui.schema.rembg_statuses) || {};
+      const rStat = rMap[rembgModel] || (ui.schema && ui.schema.rembg_status) || {};
       const statusText = rStat.installed
-        ? (rStat.model_ready ? `环境已就绪（本地权重已缓存：${rStat.model_name || rembgModel}）` : "已安装 onnxruntime，点击右侧按钮二次确认后下载模型权重")
-        : "尚未安装轻量推理引擎 onnxruntime（约 25MB）；点击右侧按钮二次确认后自动热装并下载权重";
-      const badgeText = cutMode === "remote" ? "远程服务" : cutMode === "rembg" ? (rStat.model_ready ? "本机 AI 就绪" : "待下载权重") : "内置算法";
+        ? (rStat.model_ready ? `环境已就绪（本地权重已缓存：${rStat.model_name || rembgModel}）` : "已安装 onnxruntime，点击右侧按钮立即下载模型权重")
+        : "尚未安装 onnxruntime（安装包约 25 MB），点击右侧按钮安装并下载权重";
+      const badgeText =
+        cutMode === "native_transparent"
+          ? "原生透明"
+          : cutMode === "remote"
+            ? "远程服务"
+            : cutMode === "rembg"
+              ? (rStat.model_ready ? "本机 AI 就绪" : "待下载权重")
+              : "智能幕布";
       return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
       <span class="field-label" style="margin:0;">立绘抠图方式</span>
-      <span class="status-pill ${cutMode !== "chroma" ? "status-linked" : "status-muted"}" style="font-size:11px;">${escapeHtml(badgeText)}</span>
+      <span id="cfg-cutout-badge" class="status-pill ${cutMode !== "chroma" ? "status-linked" : "status-muted"}" style="font-size:11px;">${escapeHtml(badgeText)}</span>
     </div>
     <div class="field-group" style="margin-bottom:10px;">
       <label class="field-label" for="cfg-cutout-mode">抠图引擎</label>
       <select id="cfg-cutout-mode">
-        <option value="chroma" ${cutMode === "chroma" ? "selected" : ""}>自适应幕布抠图（内置算法 · 零依赖）</option>
-        <option value="rembg" ${cutMode === "rembg" ? "selected" : ""}>本机 AI 抠图（ONNX 轻量模型 · 需下载权重）</option>
+        <option value="chroma" ${cutMode === "chroma" ? "selected" : ""}>智能幕布抠图（推荐 · 无需下载模型）</option>
+        <option value="native_transparent" ${cutMode === "native_transparent" ? "selected" : ""}>模型原生透明底（透传 transparent 参数 · 需渠道支持）</option>
+        <option value="rembg" ${cutMode === "rembg" ? "selected" : ""}>本机 AI 增强抠图（BiRefNet Lite · 需下载权重）</option>
         <option value="remote" ${cutMode === "remote" ? "selected" : ""}>远程 AI 抠图服务（HTTP API）</option>
       </select>
     </div>
-    <div id="cfg-cutout-preserve-wrap" class="field-group ${cutMode === "chroma" ? "hidden" : ""}" style="margin-bottom:10px;">
+    <div id="cfg-cutout-native-box" class="${cutMode === "native_transparent" ? "" : "hidden"}" style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;font-size:12px;line-height:1.65;color:var(--ink-secondary);">
+      <strong>说明：</strong>生图时不再要求红/绿幕，并在 OpenAI Images 接口中自动透传 <code>background="transparent"</code> 与 <code>output_format="png"</code>。若当前渠道不支持透明输出或未返回透明 PNG，将直接提示报错原因以便更换其他抠图方式。
+    </div>
+    <div id="cfg-cutout-preserve-wrap" class="field-group ${cutMode === "rembg" || cutMode === "remote" ? "" : "hidden"}" style="margin-bottom:10px;">
       <label class="check-row" style="margin:0;">
         <input id="cfg-cutout-preserve-scene" type="checkbox" ${cutCfg.preserve_scene !== false ? "checked" : ""} />
-        <span>保留立绘背景（开启保留场景置景，关闭仅留人物主体）</span>
+        <span>保留人物周围的道具与置景</span>
       </label>
     </div>
 
     <div id="cfg-cutout-rembg-box" class="${cutMode === "rembg" ? "" : "hidden"}" style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;font-size:12px;line-height:1.65;color:var(--ink-secondary);">
+      <div class="field-group" style="margin:0 0 8px;">
+        <strong>BiRefNet General Lite</strong> · 本机人物保护与置景边缘优化
+      </div>
+      <div style="margin-bottom:8px;">权重下载约 224 MB。Windows 实测推理峰值约 6 GiB（系统提交量），推理结束后释放。启动前需至少 7.5 GiB 可用提交空间，内存紧张时可选智能幕布抠图。
+      </div>
+      <details class="atelier-advanced"><summary>下载源、代理与手动安装</summary>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
         <div class="field-group" style="margin:0;">
-          <label class="field-label" for="cfg-rembg-model">本机视觉模型</label>
-          <select id="cfg-rembg-model">
-            <option value="isnet-anime" ${rembgModel === "isnet-anime" ? "selected" : ""}>isnet-anime（推荐二次元 · 约176MB）</option>
-            <option value="u2net" ${rembgModel === "u2net" ? "selected" : ""}>u2net（通用写实 · 约176MB）</option>
-            <option value="u2netp" ${rembgModel === "u2netp" ? "selected" : ""}>u2netp（轻量低内存 · 约4.7MB）</option>
+          <label class="field-label" for="cfg-rembg-source">权重下载源</label>
+          <select id="cfg-rembg-source">
+            <option value="auto" ${(cutCfg.rembg_source || "auto") === "auto" ? "selected" : ""}>自动择优（直连 + 国内镜像依次尝试）</option>
+            <option value="gh_ddlc" ${cutCfg.rembg_source === "gh_ddlc" ? "selected" : ""}>国内镜像 (gh.ddlc.top)</option>
+            <option value="ghproxy_net" ${cutCfg.rembg_source === "ghproxy_net" ? "selected" : ""}>国内镜像 (ghproxy.net)</option>
+            <option value="gh_proxy_com" ${cutCfg.rembg_source === "gh_proxy_com" ? "selected" : ""}>国内镜像 (gh-proxy.com)</option>
+            <option value="direct" ${cutCfg.rembg_source === "direct" ? "selected" : ""}>GitHub 直连（配合代理更快）</option>
           </select>
         </div>
         <div class="field-group" style="margin:0;">
-          <label class="field-label" for="cfg-rembg-proxy">下载代理（选填，留空自动试国内镜像）</label>
+          <label class="field-label" for="cfg-rembg-proxy">下载代理（选填）</label>
           <input id="cfg-rembg-proxy" type="text" placeholder="如 http://127.0.0.1:7890" value="${escapeHtml(cutCfg.rembg_proxy || "")}" />
         </div>
       </div>
-      <div><strong>注意事项：</strong>首次确认启用需下载所选 ONNX 权重（<code>isnet-anime</code> / <code>u2net</code> 约 176MB，<code>u2netp</code> 仅约 4.7MB）；无显卡 CPU 机器单张推理约 <strong>2~6 秒</strong> 并额外占用约 <strong>200~400MB</strong> 内存（异常时自动回退至自适应幕布抠图）。</div>
-      ${rStat.model_path ? `<div class="field-hint" style="margin:4px 0 0;word-break:break-all;">手动放置路径：<code>${escapeHtml(rStat.model_path)}</code>（下载后放入此处即自动就绪）</div>` : ""}
+      <div><strong>注意事项：</strong>首次使用需下载本地权重。支持 CPU 推理，内存不足时暂停抠图。</div>
+      ${rStat.model_path ? `<div class="field-hint" style="margin:4px 0 0;word-break:break-all;">手动放置路径：<code id="rembg-model-path-code">${escapeHtml(rStat.model_path)}</code>（下载后放入此处即自动就绪）</div>` : ""}
+      </details>
       <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <span id="rembg-env-status" class="field-hint" style="margin:0;flex:1;min-width:200px;word-break:break-word;">${escapeHtml(statusText)}</span>
-        <button class="btn btn-sm" id="btn-rembg-prepare" data-model-ready="${rStat.model_ready ? "1" : "0"}" type="button">${rStat.model_ready ? "重新下载权重" : "确认并下载 AI 权重"}</button>
+        <button class="btn btn-sm" id="btn-rembg-prepare" data-model-ready="${rStat.model_ready ? "1" : "0"}" type="button">${rStat.model_ready ? "删除权重" : "下载 AI 权重"}</button>
       </div>
     </div>
 
     <div id="cfg-cutout-remote-box" class="${cutMode === "remote" ? "" : "hidden"}" style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;font-size:12px;line-height:1.65;color:var(--ink-secondary);">
-      <div style="margin-bottom:8px;"><strong>说明：</strong>将立绘原图交由云端或异地显卡机上的抠图服务处理（不占本机内存与算力），超时或异常时自动回退至自适应幕布抠图。</div>
+      <div style="margin-bottom:8px;"><strong>说明：</strong>将立绘原图交由云端或异地显卡机上的抠图服务处理（不占本机内存与算力），超时或异常时自动回退至智能幕布抠图。</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
         <div class="field-group" style="margin:0;">
           <label class="field-label" for="cfg-cutout-remote-proto">远程协议类型</label>
@@ -981,6 +1042,72 @@ function openPolicySecurityModal() {
 
     <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
     ${(() => {
+      const dnCfg = s.image_denoise || {};
+      const dnLevel = ["light", "medium", "strong"].includes(dnCfg.level) ? dnCfg.level : "off";
+      const dnTryon = dnCfg.apply_tryon !== false;
+      const dnPhotos = dnCfg.apply_photos === true;
+      const dnBadge = dnLevel === "off" ? "未开启" : dnLevel === "light" ? "轻度" : dnLevel === "strong" ? "强力" : "中度";
+      return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <span class="field-label" style="margin:0;">二次元出图去噪润色（L0 梯度平滑）</span>
+      <span class="status-pill ${dnLevel !== "off" ? "status-linked" : "status-muted"}" style="font-size:11px;">${dnBadge}</span>
+    </div>
+    <div style="padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--radius-sm);background:var(--bg-canvas);margin-bottom:10px;">
+      <div class="field-group" style="margin-bottom:8px;">
+        <label class="field-label" for="cfg-denoise-level">去噪强度</label>
+        <select id="cfg-denoise-level">
+          <option value="off" ${dnLevel === "off" ? "selected" : ""}>关闭（保留原图质感）</option>
+          <option value="light" ${dnLevel === "light" ? "selected" : ""}>轻度（λ=0.0015 · 轻度去颗粒，保留织物纹理）</option>
+          <option value="medium" ${dnLevel === "medium" ? "selected" : ""}>中度（λ=0.004 · 推荐，明显消除 GPT 鱼鳞碎噪点）</option>
+          <option value="strong" ${dnLevel === "strong" ? "selected" : ""}>强力（λ=0.008 · 赛璐璐顺滑平涂质感）</option>
+        </select>
+      </div>
+      <div id="cfg-denoise-scope-wrap" class="${dnLevel === "off" ? "hidden" : ""}" style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:6px;">
+        <label class="check-row" style="margin:0;">
+          <input id="cfg-denoise-tryon" type="checkbox" ${dnTryon ? "checked" : ""} />
+          <span>应用于套装立绘</span>
+        </label>
+        <label class="check-row" style="margin:0;">
+          <input id="cfg-denoise-photos" type="checkbox" ${dnPhotos ? "checked" : ""} />
+          <span>应用于日常实拍与试拍</span>
+        </label>
+      </div>
+      <p class="field-hint" id="cfg-denoise-time" style="margin:0;">${denoiseHint(dnLevel)}</p>
+    </div>`;
+    })()}
+
+      <div class="field-group">
+        <label class="field-label" for="cfg-max-concurrency">生图并发上限</label>
+        <input id="cfg-max-concurrency" type="number" min="1" max="8" value="${runtimeCfg.max_concurrency || 2}" />
+      </div>
+    </section>
+    <section class="policy-panel" data-policy-panel="archive" ${initialPage === "archive" ? "" : "hidden"}>
+    <div class="policy-grid">
+      <div class="field-group">
+        <label class="field-label" for="cfg-max-photos">影像留存上限</label>
+        <input id="cfg-max-photos" type="number" min="1" max="10000" value="${runtimeCfg.max_photos ?? 500}" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="cfg-archive-days">归档保留（天）</label>
+        <input id="cfg-archive-days" type="number" min="1" max="365" value="${runtimeCfg.archive_retention_days ?? 14}" />
+      </div>
+    </div>
+    <p class="field-hint">新立绘同时保留生图原图，重新抠图的各版本共用一份原图。彻底删除最后一版时会一并清理未引用的原图。</p>
+    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    <div style="display:grid;grid-template-columns:1fr;gap:10px;margin-bottom:12px;">
+      <div class="field-group" style="margin:0;">
+        <label class="field-label" for="cfg-card-author">卡片默认作者署名（最多 ${Number((ui.schema && ui.schema.max_author_len) || 20)} 字，导出与导入超出自动截断）</label>
+        <input id="cfg-card-author" type="text" maxlength="${Number((ui.schema && ui.schema.max_author_len) || 20)}" placeholder="例如：你的设计师署名" value="${escapeHtml(((s.card || {}).author_name) || "")}" />
+      </div>
+      <label class="check-row">
+        <input id="cfg-card-show-badge" type="checkbox" ${(s.card || {}).show_author_badge !== false ? "checked" : ""} />
+        <span>在衣橱典藏图片右下角显示作者徽章</span>
+      </label>
+    </div>
+
+    </section>
+    <section class="policy-panel" data-policy-panel="chat" ${initialPage === "chat" ? "" : "hidden"}>
+    ${(() => {
       const srCfg = s.standalone_reply || {};
       const srEnabled = srCfg.enabled !== false;
       const srUseLlm = srCfg.use_llm === true;
@@ -1015,26 +1142,6 @@ function openPolicySecurityModal() {
     </div>`;
     })()}
 
-    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
-      <span class="field-label" style="margin:0;">出图合规与防风控提示词</span>
-      <button class="btn btn-sm btn-ghost" id="btn-reset-safety-prompt" type="button">恢复默认词条</button>
-    </div>
-    <div class="field-group">
-      <label class="check-row">
-        <input id="cfg-safety-enabled" type="checkbox" ${(s.safety_prompt || {}).enabled === true ? "checked" : ""} />
-        <span>启用自定义合规锚点与出图敏感词替换（默认关闭，不强加额外锚点）</span>
-      </label>
-    </div>
-    <div class="field-group">
-      <label class="field-label" for="cfg-safety-anchor">合规锚点提示词模板（支持 {gender_desc} 与 {style_desc} 占位符）</label>
-      <textarea id="cfg-safety-anchor" rows="3">${escapeHtml((s.safety_prompt || {}).anchor_template || ((ui.schema.safety_defaults || {}).anchor_template) || "")}</textarea>
-    </div>
-    <div class="field-group">
-      <label class="field-label" for="cfg-safety-rules">敏感词汇自动替换规则（每行一条，格式：原词 => 替换词）</label>
-      <textarea id="cfg-safety-rules" rows="4" placeholder="幼态 => 精致柔和">${escapeHtml((((s.safety_prompt || {}).replacements || ((ui.schema.safety_defaults || {}).replacements) || [])).map((r) => `${r.from || ""} => ${r.to || ""}`).filter((l) => l !== " => ").join("\n"))}</textarea>
-    </div>
-
     <details class="atelier-advanced" style="margin-top:12px;">
       <summary>自定义对话指令词（默认兼容 SOLIS 内置动作）</summary>
       <div class="atelier-advanced-body" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
@@ -1047,7 +1154,8 @@ function openPolicySecurityModal() {
       </div>
     </details>
 
-    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    </section>
+    <section class="policy-panel" data-policy-panel="solis" ${initialPage === "solis" ? "" : "hidden"}>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
       <span class="field-label">SOLIS 虚拟世界联动开关（仅联动时可启用）</span>
       <span class="status-pill ${linked ? "status-linked" : "status-muted"}">${linked ? "已连接" : "未检测到 SOLIS（已置灰锁定）"}</span>
@@ -1091,16 +1199,38 @@ function openPolicySecurityModal() {
       </div>
     </div>
 
-    <hr style="border:none;border-top:1px solid var(--hairline);margin:20px 0;" />
-    <p class="field-label" style="margin-bottom:10px;">独立访问密码保护（留空保存即解除，复用 AstrBot 管理端鉴权）</p>
+    </section>
+    <section class="policy-panel" data-policy-panel="security" ${initialPage === "security" ? "" : "hidden"}>
+    <p class="field-label" style="margin-bottom:10px;">独立访问密码（单独更新，留空后点「更新密码」解除）</p>
     <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:center;">
       <input id="sec-old-pw" type="password" placeholder="当前密码（首次留空）" />
       <input id="sec-new-pw" type="password" placeholder="新密码" />
       <button class="btn" id="btn-update-password" type="button">更新密码</button>
     </div>
+    <hr style="border:none;border-top:1px solid var(--hairline);margin:16px 0;" />
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+      <span class="field-label" style="margin:0;">出图合规与防风控提示词</span>
+      <button class="btn btn-sm btn-ghost" id="btn-reset-safety-prompt" type="button">恢复默认词条</button>
+    </div>
+    <div class="field-group">
+      <label class="check-row">
+        <input id="cfg-safety-enabled" type="checkbox" ${(s.safety_prompt || {}).enabled === true ? "checked" : ""} />
+        <span>启用自定义合规锚点与出图敏感词替换（默认关闭，不强加额外锚点）</span>
+      </label>
+    </div>
+    <div class="field-group">
+      <label class="field-label" for="cfg-safety-anchor">合规锚点提示词模板（支持 {gender_desc} 与 {style_desc} 占位符）</label>
+      <textarea id="cfg-safety-anchor" rows="3">${escapeHtml((s.safety_prompt || {}).anchor_template || ((ui.schema.safety_defaults || {}).anchor_template) || "")}</textarea>
+    </div>
+    <div class="field-group">
+      <label class="field-label" for="cfg-safety-rules">敏感词汇自动替换规则（每行一条，格式：原词 => 替换词）</label>
+      <textarea id="cfg-safety-rules" rows="4" placeholder="幼态 => 精致柔和">${escapeHtml((((s.safety_prompt || {}).replacements || ((ui.schema.safety_defaults || {}).replacements) || [])).map((r) => `${r.from || ""} => ${r.to || ""}`).filter((l) => l !== " => ").join("\n"))}</textarea>
+    </div>
+
+    </section>
   `, `
     <button class="btn btn-ghost" onclick="document.getElementById('btn-modal-close').click()" type="button">取消</button>
-    <button class="btn btn-primary" id="btn-save-daily-solis" type="button">保存策略、合规与联动设置</button>
+    <button class="btn btn-primary" id="btn-save-daily-solis" type="button">保存设置</button>
   `);
 }
 
@@ -1606,62 +1736,62 @@ const BUILTIN_TRYON_SCENE_PRESETS = [
   {
     label: "雨夜水边灯影",
     value:
-      "临水古旧石砌矮护栏与湿润青石台阶一角，斜倚着雕花复古铸铁路灯，暖金色晕光穿透细密斜织的雨丝，脚下浅浅水洼与河面泛起冷蓝与琥珀交错的倒影涟漪，散落几片濡湿深色落叶与零星水雾光斑，人物可轻倚护栏或执透明长柄雨伞，冷暖双色轮廓光勾勒发丝与衣褶",
+      "临水青石台阶弯成湿润的小平台，独立铸铁候雨亭的低弧顶以两枚铜饰收边，左右短檐微挑。人物倚在长椅旁，背后从头顶到发梢是暖光磨砂亭壁与无字复古画板。透明长柄伞斜向亭内，伞面透见画板与灯影。侧边矮石栏尽头亮着铜灯，斜雨落在灯下，石阶外侧接一弯浅水，蓝金灯影在沿阶漾开的涟漪中弯折。",
   },
   {
     label: "高定杂志光影",
     value:
-      "高定时装大片视觉构成，人物身后错落立着拉丝香槟金几何画框、半透明长虹玻璃屏风与斜切建筑光柱，地面投射利落修长的建筑斜影，空气中漂浮极细微的尘埃光粒，构图张力十足、层次丰富且克制高级",
+      "浅色石台前沿斜切，一片带细密浮雕的弧形石材展墙在人物身后由高到低卷向一侧，柔和哑光面衬住双侧发丝与发尾。拉丝香槟金曲面从墙后折出，侧面的长虹玻璃叠在金属前。低展台陈列一件抽象雕塑，窄束斜光掠过衣料，在台面留下利落长影。",
   },
   {
     label: "复古雕花拱窗",
     value:
-      "半幅欧式雕花石砌拱形落地窗与暗纹丝绒窗帘一角，金色午后斜阳穿过格子窗棂在人物衣裙与复古拼花木地板上投下菱形光斑，窗台摆放黄铜烛台、精装旧书与垂落常春藤枝蔓，静谧华丽充满电影质感",
+      "拼花木地板收成弧形窗座，一座拱顶花饰完整的独立雕花石窗内映着柔焦庭院。人物靠近半挽的暗纹丝绒帘，宽阔帘褶与木质护墙板在头发后方上下相接，薄蕾丝叠在帘上。侧旁软包窗台搁着精装书与黄铜烛台，常春藤沿窗柱攀升，午后斜阳落下菱形光斑。",
   },
   {
     label: "暮色海岸栈道",
     value:
-      "一段海边做旧原木栈道与白色系绳护栏一角，脚边轻拍着泛着碎金与淡紫微光的浅海浪花，远景虚化出暮色橘粉与深蓝交界的海平线光晕，海风吹起发丝、缎带与裙摆，飘散细碎水汽与逆光轮廓金边",
+      "几块风化木板伸出错落的栈桥前沿，背面是独立的海滨小屋门廊，低矮双坡木顶完整露出短脊和两端包角。暖光百叶窗、褪色木门和系在檐下的帆布连成发后景物，海风将长发和缎带吹向帆布内侧。绳栏末端挂着救生圈，航海灯靠在木箱旁。缩短栈桥，木板下方露出一整片由深蓝过渡到青碧的海水，占可见地面的三分之一，横贯前沿并环抱两侧木桩。近处弧形白浪向侧面舒展，后一道碎浪绕桩回卷，橘粉暮光沿波面碎开。",
   },
   {
     label: "法式街角露台",
     value:
-      "欧洲街角露天咖啡馆的大理石圆桌、藤编雕花椅与深绿条纹遮阳篷一角，桌上陈设骨瓷茶具、折页外文报与玻璃花瓶里的浅色玫瑰，斑驳梧桐树影与暖阳柔和洒在身上，浪漫惬意且细节饱满",
+      "扇形石砖露台上，独立法式橱窗以弧形顶线和两端雕花收口，条纹短篷下的雕花店门和暖光橱窗完整衬着人物发丝。窗内可见柔焦的甜点架与铜壶，玫瑰沿窗台花箱盛开。身侧藤椅和小圆桌错落摆放，骨瓷杯沿泛着微光，梧桐叶影从篷下落到桌面与裙边。露台前沿接一小段弧形街石，几片金褐落叶贴着石缝。",
   },
   {
     label: "暗夜剧场帷幕",
     value:
-      "华丽复古歌剧院一角，厚重深红或深靛垂坠丝绒大幕由金色流苏束带半挽，配以雕花黑铁艺复古灯架、散落的乐谱页与微亮水晶吊灯残影，戏剧性顶侧聚光灯勾勒出明暗对比强烈的立体轮廓与漂浮金粉光尘",
+      "弧形皇家包厢伸出一小段雕花栏板，两端带金色球饰的弧形横梁悬挂帷幕，金色流苏只挽起一侧外幕，内层深红或深靛丝绒从头顶上方一直垂到发梢以下。人物身旁是鎏金立柱、黄铜壁灯与软包座椅，座面留一页乐谱。侧上方的舞台光擦过帘褶和衣料，细小金尘仅在暗幕前浮动。",
   },
   {
     label: "中式烟雨竹廊",
     value:
-      "青瓦飞檐下的曲折木格回廊与一角太湖石小景，廊柱旁探出几竿修长翠竹与垂落水珠的竹叶，湿润青砖地面映出朦胧天光与一盏微亮纸灯笼的暖影，半透明素纱幔随微风轻扬，飘散淡薄水墨山雾与零星竹叶，典雅清逸且东方留白层次分明",
+      "青砖水榭沿一弯浅池收边，两端微翘的低矮青瓦小顶下立着半折的绢本山水画屏，屏上淡墨山色与纸面木格窗相接，托住两侧飞发和长发末端。素纱与竹叶在屏前轻动，廊柱旁置茶案、青瓷盏与太湖石。前沿青砖外露出一湾池水与两片贴水荷叶，檐雨的涟漪揉开纸灯笼的暖影，画屏留白清雅。",
   },
   {
     label: "赛博霓虹天台",
     value:
-      "雨后微湿的都市天台一角，工业风铁丝网护栏与错落金属通风管道构成硬朗空间纵深，身旁亮着青紫与洋红双色渐变的全息霓虹灯牌与发光标语灯箱，地面反光水渍倒映赛博霓虹光带，空气中漂浮微亮雨雾粒子与冷冽电光轮廓边，极具街头时尚张力",
+      "雨后台面以错层金属踏板收边，人物背后高低咬合的通风机组与无字图形灯箱覆盖头顶至发尾，发后用低亮度的宽面板。铁丝网贴着设备侧壁，管道和束线绕向底部。青紫与洋红灯带的光只扫过金属、衣褶与脚下积水。前沿踏板外露出一小块湿润天台，积水沿排水槽汇聚，倒影被细雨打碎。",
   },
   {
     label: "琉璃温室花房",
     value:
-      "复古铸铁白色玻璃花房一角，弧形雕花穹顶铁艺框架与爬满藤蔓的玻璃窗棂透进通透日光，错落摆放着青苔陶盆、盛放的绣球与悬垂蕨类绿植，木质花架上陈设黄铜喷水壶与透明玻璃标本瓶，柔和丁达尔光束穿过枝叶洒落斑驳绿影与微光花粉",
+      "半圈旧砖花台承托白色铸铁拱架，人物背后是透出柔焦植物群的磨砂窗，窗下阔叶、绣球花团与多层木架相接，发缝间可见柔和叶色。蕨类沿架垂落，细藤攀在窗柱内侧。陶盆旁放黄铜水壶和玻璃标本瓶，晨光穿过叶片洒在湿润石砖上。花台外沿接着一小片苔地，圆润溪石半掩在苔间。",
   },
   {
     label: "星轨天文穹顶",
     value:
-      "古典观测台一角，黄铜打造的立体浑天仪环轨与半幅彩绘星象拱壁在人物身后交错展开，身侧立着雕花实木星图桌与复古黄铜望远镜，几张绘有烫金星座图谱的羊皮纸随微风半浮在空中，深邃钴蓝与香槟金星尘光晕环绕四周，神秘华丽充满幻想仪式感",
+      "多边形木质观测台上，一面嵌着星座金线的深蓝珐琅星盘从黄铜齿轮座偏侧升起。人物偏离圆心，头发完整落在有明暗层次的实心盘面前，细刻度沿外圈排列。浑天仪环轨交叠于盘前，另一侧的望远镜俯向摊开星图的矮桌，暖金反光点亮冷蓝暗部。",
   },
   {
     label: "冬日雪境林间",
     value:
-      "覆盖厚厚新雪的北欧松枝拱门与古旧木质篱笆一角，枝头垂挂晶莹冰凌与零星红果，脚下踩着微陷的蓬松积雪与一盏散发暖橘烛火的复古铜提灯，细碎雪花在冷冽淡蓝冬日天光中轻舞飞扬，暖灯逆光勾勒发丝与绒边，形成通透冷暖对比",
+      "厚雪覆盖错落木阶，独立北欧门廊自带低矮双坡雪顶，积雪沿完整短屋脊向左右檐角滑落。松枝拱门环绕木门，拱心是关闭的木门和结霜暖窗，双侧发丝与最低卷发都衬在门窗前。挂雪松枝贴着门柱垂下，点缀红果、松果与短冰凌。壁灯照亮木柴堆，细雪在门前暖光里飘落。最下一级木阶半埋进松软雪地，前方一串浅脚印斜向侧边，雪地一侧微微隆起，露出带雪的矮松枝与蓝紫色凹影。",
   },
   {
     label: "复古黑胶唱片角",
     value:
-      "暖调复古黑胶听音角，胡桃木格栅墙面与错落摆放的黑胶唱片封面构成丰富纵深，旁侧木质边几上放着旋转中的黑胶唱机、黄铜台灯与半杯折射琥珀光晕的冰镇苏打，百叶窗漏进暖橙黄昏斜光，带有细腻胶片颗粒感与慵懒摩登气息",
+      "错层木地台上立着高过头顶的胡桃木唱片柜，织物吸音板和低对比度唱片封套在发丝后方连成一片。人物身侧的黑胶唱机靠柜摆放，透明防尘盖透见后方木纹与唱片。复古音箱旁露出皮椅扶手，黄铜台灯映亮电子管，百叶窗暖橙斜光掠过唱片沟槽。",
   },
 ];
 

@@ -169,7 +169,7 @@ function renderLookbookView() {
     )
     .join("");
 
-  const lookPortraits = (ui.photos || []).filter((ph) => ph.outfit_id === look.id && ph.mode === "portrait");
+  const lookPortraits = (ui.photos || []).filter((ph) => ph.outfit_id === look.id && ph.mode === "portrait" && !ph.extra?.cutout_warning);
   const hasPortraitHistory = lookPortraits.length > 0;
   const portraitHistoryTrayHtml =
     showPortrait && ui.lookbookPortraitDrawerOpen && hasPortraitHistory
@@ -207,6 +207,7 @@ function renderLookbookView() {
     ? `<div class="hero-stage-top-left">
          <div class="poster-style-pills" aria-label="画报排版风格">${stylePills}</div>
          <button class="poster-edit-pill" data-edit-poster-meta="${escapeHtml(look.id)}" type="button" title="自定义画报主题名、英文大字与配色">编辑主题字</button>
+         ${hasPortrait ? `<button class="poster-edit-pill" data-portrait-detail="${escapeHtml(look.id)}" type="button">立绘详情</button>` : ""}
          ${hasPortraitHistory ? `<button class="poster-edit-pill ${ui.lookbookPortraitDrawerOpen ? "active" : ""}" data-toggle-portrait-history="toggle" type="button" title="查看并切换该套装的历史生成立绘">历史立绘 (${lookPortraits.length})</button>` : ""}
          <button class="poster-edit-pill poster-replay-pill" data-replay-lookbook-intro="1" type="button" title="重放完整三段式分镜开场动画">▸ 重放动画</button>
        </div>
@@ -345,7 +346,7 @@ function renderLookbookView() {
     introMode === "full"
       ? "stage-intro-full is-act1"
       : introMode === "brief"
-        ? "stage-intro-brief is-act2"
+        ? "stage-intro-brief is-waiting-img"
         : "";
 
   const stageClass = showPortrait
@@ -457,6 +458,7 @@ function renderLookbookView() {
       </div>
     `;
     bindLazyImages(host);
+    bindPortraitFocus(host, focusZone);
     orchestrateLookbookStageIntro(host, introMode, outfits, safeIdx);
     return;
   }
@@ -506,7 +508,74 @@ function renderLookbookView() {
     </div>
   `;
   bindLazyImages(host);
+  bindPortraitFocus(host, focusZone);
   orchestrateLookbookStageIntro(host, introMode, outfits, safeIdx);
+}
+
+// Use the same normalized crop convention as the server, including older 0..1000 boxes.
+function portraitFocusFrame(zone, raw, w, h, iw, ih) {
+  const defaults = { face: [.39, .02, .61, .3], attire: [.32, .2, .68, .63], lower: [.33, .55, .67, .98] };
+  const values = Array.isArray(raw) && raw.length === 4 ? raw.map(Number) : [];
+  const divisor = Math.max(...values) > 1.01 ? 1000 : 1;
+  const [x, y, r, b] = values.map(n => n / divisor);
+  const valid = x >= 0 && y >= 0 && r <= 1 && b <= 1 && r-x >= .08 && b-y >= .08 && r-x <= .95 && b-y <= .95;
+  const [l, t, right, bottom] = valid ? [x,y,r,b] : defaults[zone];
+  const fit = Math.min(w/iw, h/ih);
+  const scale = Math.min(Math.max(fit, h/ih) * (zone === 'face' ? 3.4 : 2.6),
+    .78*w / ((right-l)*iw), .81*h / ((bottom-t)*ih));
+  const width = Math.round(iw*scale), height = Math.round(ih*scale);
+  const top = (h-height*(t+bottom))/2;
+  // Avoid centering a large blank strip above a cropped roof or below the feet.
+  const offset = height < h ? top : Math.max(h-height, Math.min(0, top));
+  return { width, height, left: Math.round((w-width*(l+right))/2), top: Math.round(offset) };
+}
+
+let portraitResizeObserver;
+function bindPortraitFocus(host, zone) {
+  portraitResizeObserver?.disconnect();
+  const fig = host.querySelector('.portrait-figure-layer');
+  const img = fig?.querySelector('.portrait-main-img');
+  if (!img) return;
+  const refresh = () => {
+    if (fig.isConnected && ui.lookbookFocusZone) updatePortraitFocus(fig, ui.lookbookFocusZone, false);
+  };
+  img.addEventListener('load', refresh);
+  if (typeof ResizeObserver !== 'undefined') {
+    portraitResizeObserver = new ResizeObserver(refresh);
+    portraitResizeObserver.observe(fig);
+  }
+  if (zone) refresh();
+}
+
+function updatePortraitFocus(fig, zone, animate = true) {
+  const img = fig.querySelector('.portrait-main-img');
+  if (!img?.complete || img.naturalWidth <= 1 || !fig.clientWidth || !fig.clientHeight) return;
+  const prev = img.getBoundingClientRect();
+  img._focusMotion?.cancel();
+  if (zone) {
+    const photo = (ui.photos || []).find(p => p.media_id === img.dataset.mediaId &&
+      p.outfit_id === fig.dataset.openLook && p.mode === 'portrait');
+    const look = (ui.outfits || []).find(o => o.id === fig.dataset.openLook && o.tryon_media_id === img.dataset.mediaId);
+    const box = photo?.extra?.detail_boxes?.[zone] ?? look?.detail_boxes?.[zone];
+    const frame = portraitFocusFrame(zone, box, fig.clientWidth,
+      fig.clientHeight, img.naturalWidth, img.naturalHeight);
+    for (const [key, value] of Object.entries(frame)) img.style[key] = `${value}px`;
+    img.classList.add('focus-original');
+  } else {
+    img.classList.remove('focus-original');
+    for (const key of ['width','height','left','top']) img.style.removeProperty(key);
+  }
+  // Animate from the previous visual bounds. Once finished, the browser paints
+  // the full PNG at its final layout size, with no persistent scale transform.
+  if (!animate || !img.animate || !prev.width || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const next = img.getBoundingClientRect();
+  if (!next.width) return;
+  const dx = prev.left - next.left + (prev.width - next.width)/2;
+  const dy = prev.top - next.top + (prev.height - next.height)/2;
+  img._focusMotion = img.animate([
+    { transformOrigin: 'center', transform: `translate(${dx}px,${dy}px) scale(${prev.width/next.width})` },
+    { transformOrigin: 'center', transform: 'none' },
+  ], { duration: 650, easing: 'cubic-bezier(.22,1,.36,1)' });
 }
 
 function orchestrateLookbookStageIntro(host, introMode, outfits, currentIdx) {
@@ -518,16 +587,46 @@ function orchestrateLookbookStageIntro(host, introMode, outfits, currentIdx) {
     vp.classList.remove("stage-intro-full", "stage-intro-brief", "is-act1", "is-act2");
     return;
   }
+  const heroImg = vp.querySelector(".portrait-main-img");
+  let imgReady = Boolean(
+    heroImg &&
+      heroImg.classList.contains("sw-img-ready") &&
+      heroImg.complete &&
+      heroImg.naturalWidth > 1
+  );
+
   if (introMode === "brief") {
-    // Brief mode already has is-act2; keep classes in place so completion never triggers a style revert or flash
+    let briefLaunched = false;
+    const launchBrief = () => {
+      if (briefLaunched || !vp.isConnected) return;
+      briefLaunched = true;
+      window.requestAnimationFrame(() => {
+        if (!vp.isConnected) return;
+        vp.classList.remove("is-waiting-img");
+        vp.classList.add("is-act2");
+      });
+    };
+    const onImgReady = () => {
+      if (!heroImg || heroImg.naturalWidth <= 1) return;
+      if (typeof heroImg.decode === "function") {
+        heroImg.decode().catch(() => {}).finally(launchBrief);
+      } else {
+        launchBrief();
+      }
+    };
+    if (!heroImg || imgReady) {
+      launchBrief();
+    } else {
+      heroImg.addEventListener("load", onImgReady);
+      heroImg.addEventListener("error", launchBrief, { once: true });
+      window.setTimeout(launchBrief, 6500);
+    }
     return;
   }
 
   // Full two-act reveal: play Act I foreground typography while waiting for portrait decode, then launch Act II orbital arc swap
-  const heroImg = vp.querySelector(".portrait-main-img");
   let act2Launched = false;
   let minElapsed = false;
-  let imgReady = Boolean(heroImg && heroImg.complete && heroImg.naturalWidth > 0);
 
   const launchAct2 = () => {
     if (act2Launched || !vp.isConnected) return;
@@ -542,11 +641,22 @@ function orchestrateLookbookStageIntro(host, introMode, outfits, currentIdx) {
 
   if (heroImg && !imgReady) {
     const onDone = () => {
+      if (heroImg.naturalWidth <= 1) return;
+      const mark = () => {
+        imgReady = true;
+        tryLaunch();
+      };
+      if (typeof heroImg.decode === "function") {
+        heroImg.decode().catch(() => {}).finally(mark);
+      } else {
+        mark();
+      }
+    };
+    heroImg.addEventListener("load", onDone);
+    heroImg.addEventListener("error", () => {
       imgReady = true;
       tryLaunch();
-    };
-    heroImg.addEventListener("load", onDone, { once: true });
-    heroImg.addEventListener("error", onDone, { once: true });
+    }, { once: true });
   }
 
   window.setTimeout(() => {
@@ -556,13 +666,104 @@ function orchestrateLookbookStageIntro(host, introMode, outfits, currentIdx) {
 
   window.setTimeout(() => {
     launchAct2();
-  }, 1850);
+  }, 6500);
 }
 
 
 /* ---------------- Editorial Lightbox ---------------- */
 
-async function openLightbox(index) {
+let previewController;
+let portraitBackground = "paper";
+
+function bindPortraitPreview(img, meta, photo) {
+  const wrap = img.parentElement;
+  const abort = new AbortController();
+  previewController = abort;
+  const signal = abort.signal;
+  const accent = photo.extra?.poster_meta?.accent_hex;
+  wrap.style.setProperty("--preview-tone", /^#[0-9a-f]{6}$/i.test(accent) ? accent : "#b29374");
+  let zoom = 1, x = 0, y = 0, drag = null;
+  const paint = () => {
+    const maxX = Math.max(0, (img.clientWidth * zoom - wrap.clientWidth) / 2 + 16);
+    const maxY = Math.max(0, (img.clientHeight * zoom - wrap.clientHeight) / 2 + 16);
+    x = Math.min(maxX, Math.max(-maxX, x));
+    y = Math.min(maxY, Math.max(-maxY, y));
+    img.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    wrap.classList.toggle("is-zoomed", zoom > 1);
+    meta.querySelector("[data-zoom='reset']").textContent = `${Math.round(zoom * 100)}%`;
+  };
+  const scale = (factor, cx = 0, cy = 0) => {
+    const next = Math.max(1, Math.min(10, zoom * factor));
+    x = cx + (x - cx) * next / zoom;
+    y = cy + (y - cy) * next / zoom;
+    zoom = next;
+    if (zoom === 1) x = y = 0;
+    paint();
+  };
+  const background = key => {
+    portraitBackground = key;
+    wrap.dataset.preview = key;
+    meta.querySelectorAll("[data-bg]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.bg === key)));
+  };
+  background(portraitBackground);
+  paint();
+  meta.addEventListener("click", e => {
+    const {bg, zoom: action} = e.target.dataset;
+    if (bg) background(bg);
+    if (action) scale(action === "reset" ? 0 : action === "in" ? 1.4 : 1 / 1.4);
+  }, {signal});
+  wrap.addEventListener("wheel", e => {
+    e.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    scale(e.deltaY < 0 ? 1.2 : 1 / 1.2, e.clientX - rect.left - rect.width / 2, e.clientY - rect.top - rect.height / 2);
+  }, {passive: false, signal});
+  wrap.addEventListener("dblclick", () => scale(zoom > 1 ? 0 : 2), {signal});
+  wrap.addEventListener("dragstart", e => e.preventDefault(), {signal});
+  wrap.addEventListener("pointerdown", e => {
+    if (zoom <= 1 || e.button !== 0) return;
+    wrap.setPointerCapture(e.pointerId);
+    drag = {id: e.pointerId, dx: e.clientX - x, dy: e.clientY - y};
+  }, {signal});
+  wrap.addEventListener("pointermove", e => {
+    if (drag?.id !== e.pointerId) return;
+    x = e.clientX - drag.dx;
+    y = e.clientY - drag.dy;
+    paint();
+  }, {signal});
+  wrap.addEventListener("lostpointercapture", () => { drag = null; }, {signal});
+  signal.addEventListener("abort", () => {
+    delete wrap.dataset.preview;
+    wrap.style.removeProperty("--preview-tone");
+    wrap.classList.remove("is-zoomed");
+    img.style.transform = "";
+  });
+}
+
+let lightboxRevision = 0;
+function portraitQualityInfo(photo, natural, original) {
+  const e = photo.extra || {}, request = e.image_request || {}, sizes = e.pixel_sizes || {};
+  const dims = pair => pair?.length === 2 ? pair.join(' × ') : '';
+  const src = sizes.source || (original || e.cutout_warning ? natural : null);
+  const result = sizes.result || (!original && !e.cutout_warning ? natural : null);
+  const layout = { center:'中央高背', left:'左高右低', right:'右高左低', wrap:'两侧环抱', steps:'错层叠置' };
+  const screen = { green:'绿幕', magenta:'品红幕', blue:'蓝幕', red:'红幕', neutral:'浅灰底', native:'原生透明' };
+  const entries = [
+    ['请求', [request.resolution, request.quality, request.size].filter(Boolean).join(' · ')],
+    ['原图', dims(src)], ['成品', dims(result)],
+    ['像素', natural ? `${Math.round(natural[0]*natural[1]/10000)} 万` : ''],
+    ['裁剪', ['face','attire','lower'].map((key,i) => sizes.crops?.[key] ? ['头部','服饰','下身'][i]+dims(sizes.crops[key]) : '').filter(Boolean).join(' · ')],
+    ['构图', layout[e.layout]], ['指定底色', screen[e.requested_screen]],
+    ['去噪', e.timings_seconds?.['去噪'] != null ? `${e.timings_seconds['去噪']} 秒` : ''],
+  ].filter(([,v]) => v);
+  const [w,h] = String(request.size || '').split('x').map(Number);
+  const target = w*h || ({'4K': 8000000, '2K': 3100000}[request.resolution]);
+  const warning = src && target && src[0]*src[1] < target*.8;
+  return `<details class="portrait-quality"><summary>图片信息 · ${escapeHtml(dims(natural))}</summary>
+    <dl>${entries.map(([k,v]) => `<dt>${k}</dt><dd>${escapeHtml(String(v))}</dd>`).join('')}</dl></details>` +
+    (warning ? `<p class="portrait-size-notice">返回尺寸 ${escapeHtml(dims(src))}，明显低于请求的 ${escapeHtml(request.resolution || request.size)}，未自动重试。</p>` : '');
+}
+
+async function openLightbox(index, original = false) {
   const list = ui.lightboxItems || [];
   if (!list.length) return;
   const idx = (index + list.length) % list.length;
@@ -573,15 +774,31 @@ async function openLightbox(index) {
   const meta = $("lightbox-meta");
   if (!box || !img || !meta) return;
 
+  previewController?.abort();
   box.classList.remove("hidden");
-  img.src = "";
-  const dataUrl = await loadMediaDataUrl(photo.media_id, 0);
-  if (ui.lightboxIndex === idx && dataUrl) img.src = dataUrl;
+  img.classList.remove("sw-img-ready");
+  img.classList.add("sw-img-loading");
+  img.src = _TRANSPARENT_PLACEHOLDER_SRC;
+  meta.innerHTML = "";
+  const revision = ++lightboxRevision;
+  const portrait = photo.mode === "portrait";
+  const uncut = portrait && photo.extra?.cutout_warning;
+  const source = portrait && photo.extra?.source_backdrop && photo.target_media_id;
+  const dataUrl = await loadMediaDataUrl(original && source ? source : photo.media_id, 0);
+  if (revision !== lightboxRevision) return;
+  if (!dataUrl && original) {
+    toast("未找到生图原图。", true);
+    return openLightbox(idx);
+  }
+  if (dataUrl) {
+    img.addEventListener("load", () => _markImgReady(img), { once: true });
+    img.src = dataUrl;
+  }
 
   const matchedOutfit = photo.outfit_id ? (ui.outfits || []).find((o) => o.id === photo.outfit_id) : null;
   const isCurrentPortrait = Boolean(photo.mode === "portrait" && matchedOutfit && matchedOutfit.tryon_media_id === photo.media_id);
   const portraitApplyBtnHtml =
-    photo.mode === "portrait" && photo.outfit_id
+    photo.mode === "portrait" && photo.outfit_id && !uncut
       ? `<button class="btn btn-sm" style="width:100%;margin-bottom:8px;background:${isCurrentPortrait ? "rgba(215,180,132,0.22)" : "rgba(215,180,132,0.88)"};color:${isCurrentPortrait ? "#e5cca3" : "#1c1917"};border-color:rgba(215,180,132,0.5);" data-select-outfit-portrait="${escapeHtml(photo.id)}" data-outfit-id="${escapeHtml(photo.outfit_id)}" type="button" ${isCurrentPortrait ? "disabled" : ""}>${isCurrentPortrait ? "当前套装使用中" : "设为该套装当前立绘"}</button>`
       : "";
 
@@ -595,17 +812,39 @@ async function openLightbox(index) {
     </div>
     ${photo.intent ? `<p style="font-size:13px;line-height:1.6;color:#ebe4da;">${escapeHtml(photo.intent)}</p>` : ""}
     <div style="margin-top:6px;">
+      ${portrait ? `<div class="preview-controls">
+        <div>${[["paper","画报底色"],["grid","棋盘"],["white","白"],["gray","灰"],["black","黑"]].map(([key,label]) => `<button type="button" data-bg="${key}">${label}</button>`).join("")}</div>
+        <div><button type="button" data-zoom="out" aria-label="缩小">−</button><button type="button" data-zoom="reset" title="重置缩放">100%</button><button type="button" data-zoom="in" aria-label="放大">＋</button></div>
+        <small>滚轮缩放 · 放大后拖动 · 双击复位</small>
+      </div>` : ""}
+      ${portrait ? `<div data-quality-info></div>` : ""}
       ${portraitApplyBtnHtml}
-      <button class="btn btn-sm" style="width:100%;background:rgba(255,255,255,0.12);color:#faf8f5;border-color:rgba(255,255,255,0.22);" data-dl-media="${escapeHtml(photo.media_id)}" data-dl-name="${escapeHtml((photo.outfit_name || photoModeLabel(photo.mode)) + "_" + String(photo.id || "").slice(0, 6))}" type="button">下载原图</button>
+      ${source ? `<div class="portrait-tools">
+        ${uncut ? `<span class="portrait-note">${escapeHtml(uncut)}</span>` : `<button type="button" class="btn btn-sm" data-portrait-source="${original ? "result" : "original"}">${original ? "查看成品" : "查看原图"}</button>`}
+        <button type="button" class="btn btn-sm" data-portrait-recut="${escapeHtml(photo.id)}" ${photo.status === "trash" ? "disabled" : ""}>重新抠图</button>
+      </div><p class="portrait-note">${original ? "正在预览生图原图。" : ""}按已保存的抠图设置处理，不重新生图。新版需手动设为当前立绘。</p>` : portrait ? `<p class="portrait-note">此版本未保留生图原图，仅可下载成品。</p>` : ""}
+      <button class="btn btn-sm" style="width:100%;background:rgba(255,255,255,0.12);color:#faf8f5;border-color:rgba(255,255,255,0.22);" data-dl-media="${escapeHtml(photo.media_id)}" data-dl-name="${escapeHtml((photo.outfit_name || photoModeLabel(photo.mode)) + "_" + String(photo.id || "").slice(0, 6))}" type="button">${portrait && !uncut ? "下载透明立绘" : "下载原图"}</button>
     </div>
     <div style="margin-top:auto;padding-top:16px;border-top:1px solid rgba(255,255,255,0.12);">
       <p style="font-size:11px;color:#b8afa6;margin-bottom:6px;">完整摄影提示词记录</p>
       <p style="font-size:12px;line-height:1.6;color:#dfd8ce;white-space:pre-wrap;">${escapeHtml(photo.prompt_used || "")}</p>
     </div>
   `;
+  if (portrait && dataUrl) {
+    bindPortraitPreview(img, meta, photo);
+    const info = meta.querySelector('[data-quality-info]');
+    const update = () => {
+      if (revision !== lightboxRevision || !info || img.naturalWidth <= 1) return;
+      info.innerHTML = portraitQualityInfo(photo, [img.naturalWidth, img.naturalHeight], original);
+    };
+    if (img.complete) update();
+    else img.addEventListener('load', update, { once: true });
+  }
 }
 
 function closeLightbox() {
+  previewController?.abort();
+  ++lightboxRevision;
   const box = $("lightbox");
   if (box) box.classList.add("hidden");
 }
@@ -712,6 +951,7 @@ function renderPhotoDeckOverlay() {
   }
   const dlBtn = $("btn-deck-download");
   if (dlBtn) {
+    dlBtn.textContent = cur.mode === "portrait" && !cur.extra?.cutout_warning ? "下载透明立绘" : "下载原图";
     dlBtn.setAttribute("data-dl-media", cur.media_id || "");
     dlBtn.setAttribute("data-dl-name", `${deck.outfitName || "photo"}_${String(cur.id || "").slice(0, 6)}`);
   }

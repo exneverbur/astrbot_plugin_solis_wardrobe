@@ -221,6 +221,7 @@ function syncPhotoPoolDraftFromDom() {
     const keyEl = card.querySelector(".prov-item-key");
     const proxyEl = card.querySelector(".prov-item-proxy");
     const modelEl = card.querySelector(".prov-item-model");
+    const resEl = card.querySelector(".prov-item-resolution");
     const qualEl = card.querySelector(".prov-item-quality");
     const timeoutEl = card.querySelector(".prov-item-timeout");
     next.push({
@@ -232,6 +233,7 @@ function syncPhotoPoolDraftFromDom() {
       api_key: keyEl ? (keyEl.value.trim() || "__KEEP__") : "__KEEP__",
       api_key_configured: Boolean(existing.api_key_configured || (keyEl && keyEl.value.trim())),
       model: modelEl ? modelEl.value.trim() : "",
+      default_resolution: resEl ? resEl.value : "",
       default_quality: qualEl ? qualEl.value : "",
       timeout_seconds: Math.max(10, Number((timeoutEl && timeoutEl.value) || 120)),
       proxy: proxyEl ? proxyEl.value.trim() : "",
@@ -253,6 +255,7 @@ function collectProviderPayload() {
         api_key: primary.api_key || "__KEEP__",
         model: primary.model || "",
         timeout_seconds: Number(primary.timeout_seconds || 120),
+        default_resolution: primary.default_resolution || "",
         default_quality: primary.default_quality || "",
         proxy: primary.proxy || "",
       },
@@ -307,6 +310,34 @@ function _applySavedDockPos(dock) {
   }
 }
 
+function taskSteps(it) {
+  const done = it.timings_seconds || {};
+  const live = it.active_steps || {};
+  const names = ["策划", "生图等待", "生图", "抠图等待", "抠图", "去噪等待", "去噪", "视觉", "裁剪"];
+  const lines = names.filter(k => k in live || (k in done && (!k.endsWith("等待") || done[k] >= .1)));
+  return lines.length ? `<div class="task-times">${lines.map(k => `<span class="${k in live ? "live" : ""}">${k in live ? "●" : "·"} ${k} ${Number(live[k] ?? done[k]).toFixed(1)}s</span>`).join("")}</div>` : "";
+}
+
+function refreshTaskList(list, html) {
+  // Keep the scroll container alive, including while dragging its scrollbar.
+  const top = list.scrollTop;
+  const atEnd = top > 0 && list.scrollHeight - list.clientHeight - top <= 1;
+  const edge = list.getBoundingClientRect().top;
+  const anchor = top > 0 && !atEnd
+    ? Array.from(list.children).find(row => row.getBoundingClientRect().bottom > edge)
+    : null;
+  const offset = anchor ? anchor.getBoundingClientRect().top - edge : 0;
+  list.innerHTML = html;
+  if (atEnd) {
+    list.scrollTop = list.scrollHeight;
+  } else if (anchor) {
+    const row = Array.from(list.children).find(item => item.dataset.taskId === anchor.dataset.taskId);
+    list.scrollTop = row ? list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - offset : top;
+  } else if (top === 0) {
+    list.scrollTop = 0;
+  }
+}
+
 function renderTaskDock() {
   const dock = $("task-dock");
   if (!dock) return;
@@ -345,16 +376,17 @@ function renderTaskDock() {
       const rawRight = it.status === "failed" ? (it.error || "异常") : (it.detail || "");
       const subRight = rawRight && rawRight.trim() !== stageText ? rawRight.trim() : "";
       return `
-        <div class="task-item ${escapeHtml(it.status)}">
+        <div class="task-item ${escapeHtml(it.status)}" data-task-id="${escapeHtml(it.id)}">
           <div class="task-item-top">
             <span>${escapeHtml(it.title)}</span>
-            <span class="tabular" style="color:${it.status === "failed" ? "var(--accent-crimson)" : "var(--ink-secondary)"};">${escapeHtml(stText)}</span>
+            <span class="tabular" style="color:${it.status === "failed" ? "var(--accent-crimson)" : "var(--ink-secondary)"};">${Number(it.elapsed_seconds || 0).toFixed(0)}s · ${escapeHtml(stText)}</span>
           </div>
           <div class="task-mini-bar" style="background:rgba(28,25,23,0.1);"><div class="task-mini-fill" style="width:${Number(it.progress || 0)}%;background:${it.status === "failed" ? "var(--accent-crimson)" : "var(--accent-bronze)"};"></div></div>
           <div class="task-item-sub">
             <span>${escapeHtml(stageText)}</span>
             ${subRight ? `<span style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(subRight)}">${escapeHtml(subRight)}</span>` : ""}
           </div>
+          ${taskSteps(it)}
         </div>`;
     })
     .join("");
@@ -372,22 +404,58 @@ function renderTaskDock() {
        </div>`
     : "";
 
-  dock.innerHTML = `
-    ${popHtml}
-    <div class="task-pill" id="task-dock-pill" title="按住可拖拽调整悬浮位置，轻点展开或收起详情">
-      <span class="task-spinner ${spinnerCls}" style="${primary.status === "failed" && running === 0 ? "background:var(--accent-crimson);border-color:var(--accent-crimson);" : ""}"></span>
-      <div class="task-pill-body">
-        <div class="task-pill-title">${escapeHtml(pillLabel)}</div>
-        <div class="task-mini-bar"><div class="task-mini-fill" style="width:${pct}%;"></div></div>
-      </div>
-      <span class="task-pill-pct">${pct}%</span>
-    </div>`;
+  let popSlot = dock.querySelector(":scope > .task-popover-slot");
+  let pill = dock.querySelector(":scope > #task-dock-pill");
+  if (!popSlot || !pill) {
+    dock.innerHTML = `
+      <div class="task-popover-slot"></div>
+      <div class="task-pill" id="task-dock-pill" title="按住可拖拽调整悬浮位置，轻点展开或收起详情">
+        <span class="task-spinner"></span>
+        <div class="task-pill-body">
+          <div class="task-pill-title"></div>
+          <div class="task-mini-bar"><div class="task-mini-fill"></div></div>
+        </div>
+        <span class="task-pill-pct"></span>
+      </div>`;
+    popSlot = dock.querySelector(":scope > .task-popover-slot");
+    pill = dock.querySelector(":scope > #task-dock-pill");
+  }
+
+  if (popSlot) {
+    if (popSlot.dataset.lastHtml !== popHtml) {
+      const list = popSlot.querySelector(".task-popover-list");
+      if (list && ui.tasks.expanded) {
+        popSlot.querySelector(".task-popover-title").textContent = `任务队列（${running} 进行中）`;
+        refreshTaskList(list, listHtml);
+      } else {
+        popSlot.innerHTML = popHtml;
+      }
+      popSlot.dataset.lastHtml = popHtml;
+    }
+  }
+  if (pill) {
+    const spinner = pill.querySelector(".task-spinner");
+    if (spinner) {
+      spinner.classList.toggle("idle", spinnerCls === "idle");
+      const failedIdle = primary.status === "failed" && running === 0;
+      spinner.style.background = failedIdle ? "var(--accent-crimson)" : "";
+      spinner.style.borderColor = failedIdle ? "var(--accent-crimson)" : "";
+    }
+    const titleEl = pill.querySelector(".task-pill-title");
+    if (titleEl && titleEl.textContent !== pillLabel) titleEl.textContent = pillLabel;
+    const fillEl = pill.querySelector(".task-mini-fill");
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    const pctEl = pill.querySelector(".task-pill-pct");
+    if (pctEl && pctEl.textContent !== `${pct}%`) pctEl.textContent = `${pct}%`;
+  }
   _syncDockPopoverPlacement(dock);
 }
 
 async function pollTaskStatus(scheduleNext = true) {
   const res = await apiGet("tasks/status");
   if (res && res.ok) {
+    ui.tasks.denoiseSamples = res.denoise_samples || {};
+    if ($("cfg-denoise-time") && $("cfg-denoise-level")) $("cfg-denoise-time").textContent = denoiseHint($("cfg-denoise-level").value);
     const prevRunning = lastRunningTaskCount;
     ui.tasks.items = res.items || [];
     ui.tasks.running = Number(res.running || 0);
@@ -497,7 +565,7 @@ async function downloadMediaById(mediaId, nameHint = "wardrobe_photo") {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  toast("已开始下载高清原图。");
+  toast("已开始下载图片。");
 }
 
 function openPhotoDeck(outfitId, startIndex = 0) {
@@ -863,6 +931,7 @@ function bindGlobalEvents() {
         fig.setAttribute("title", "点击查看套装细节与实拍记录");
       }
       vp.classList.toggle("has-focus", Boolean(ui.lookbookFocusZone));
+      updatePortraitFocus(fig, ui.lookbookFocusZone);
       document.querySelectorAll(".detail-loupe-card[data-hero-focus]").forEach((btn) => {
         btn.classList.toggle("active", btn.getAttribute("data-hero-focus") === ui.lookbookFocusZone);
       });
@@ -1842,6 +1911,49 @@ function bindGlobalEvents() {
     }
 
     // ---- Journal & Lightbox ----
+    const detail = t.closest("[data-portrait-detail]");
+    if (detail) {
+      const outfit = ui.outfits.find(o => o.id === detail.dataset.portraitDetail);
+      if (!outfit) return;
+      const records = await apiGet("photos/list", {outfit_id: outfit.id, mode: "portrait", status: "all", limit: "1000"});
+      if (!records?.ok) return toast(records?.error || "立绘记录读取失败。", true);
+      const items = records.items || [];
+      const current = items.findIndex(p => p.media_id === outfit.tryon_media_id);
+      const selected = items[current] || {mode: "portrait", media_id: outfit.tryon_media_id, outfit_name: outfit.name};
+      ui.lightboxItems = [selected, ...items.filter(p => p.status === "active" && p.id !== selected.id)];
+      await openLightbox(0);
+      return;
+    }
+    if (t.dataset.portraitSource) {
+      await openLightbox(ui.lightboxIndex, t.dataset.portraitSource === "original");
+      return;
+    }
+    if (t.dataset.portraitRecut) {
+      const id = t.dataset.portraitRecut;
+      const remote = ui.settings?.portrait_cutout?.mode === "remote";
+      if (remote && !window.confirm("将生图原图发送到已配置的远程抠图服务，是否继续？")) return;
+      const revision = lightboxRevision;
+      const previous = ui.lightboxItems.slice();
+      t.disabled = true;
+      t.textContent = "抠图中…";
+      try {
+        const res = await apiPost("portraits/recut", {photo_id: id, allow_remote: remote});
+        if (!res?.ok) return toast(res?.error || "重新抠图失败。", true);
+        await refreshPhotos();
+        renderActiveView();
+        if (revision === lightboxRevision) {
+          ui.lightboxItems = [res.photo, ...previous.filter(p => p.id !== res.photo.id)];
+          await openLightbox(0);
+        }
+        toast(res.reused ? "已有相同成品，未重复保存。" : "新版已存入影像志，原立绘未被替换。");
+      } catch (err) {
+        toast("请求或刷新失败，请先到影像志检查是否已保存。", true);
+      } finally {
+        t.disabled = false;
+        t.textContent = "重新抠图";
+      }
+      return;
+    }
     const dlBtn = t.closest("[data-dl-media]");
     if (dlBtn) {
       await downloadMediaById(
@@ -1973,57 +2085,106 @@ function bindGlobalEvents() {
     }
 
     if (t.id === "btn-rembg-prepare") {
-      const modelName = ($("cfg-rembg-model") && $("cfg-rembg-model").value) || "isnet-anime";
-      const isRedownload = t.dataset.modelReady === "1";
-      const idleLabel = isRedownload ? "重新下载权重" : "确认并下载 AI 权重";
-      if (t.dataset.confirmArmed !== "1") {
-        t.dataset.confirmArmed = "1";
-        t.classList.add("btn-primary");
-        t.textContent = isRedownload ? `再次点击确认重新下载（${modelName}）` : `再次点击确认安装并下载（${modelName}）`;
-        const statusEl = $("rembg-env-status");
-        if (statusEl) {
-          statusEl.textContent = isRedownload
-            ? `请再次点击确认：将重新下载并覆盖本地 ${modelName}.onnx 权重文件。`
-            : `请再次点击确认：若未安装将自动热装轻量 onnxruntime（约 25MB），并下载 ${modelName} 权重（占用约 300~500MB 内存）。`;
-        }
-        window.setTimeout(() => {
-          if (t && t.dataset.confirmArmed === "1") {
-            t.dataset.confirmArmed = "";
-            t.classList.remove("btn-primary");
-            t.textContent = t.dataset.modelReady === "1" ? "重新下载权重" : "确认并下载 AI 权重";
+      const modelName = "birefnet-general-lite";
+      const isReady = t.dataset.modelReady === "1";
+      const statusEl = $("rembg-env-status");
+      if (isReady) {
+        t.disabled = true;
+        t.textContent = "正在删除…";
+        const delRes = await apiPost("settings/rembg-delete", { rembg_model: modelName });
+        t.disabled = false;
+        if (delRes && delRes.ok) {
+          if (ui.schema) {
+            ui.schema.rembg_status = delRes;
+            if (delRes.rembg_statuses) ui.schema.rembg_statuses = delRes.rembg_statuses;
           }
-        }, 8000);
+          t.dataset.modelReady = "0";
+          t.textContent = "下载 AI 权重";
+          if ($("cfg-cutout-badge") && $("cfg-cutout-mode") && $("cfg-cutout-mode").value === "rembg") {
+            $("cfg-cutout-badge").textContent = "待下载权重";
+          }
+          if (statusEl) {
+            statusEl.textContent = delRes.installed
+              ? "已安装 onnxruntime，点击右侧按钮立即下载模型权重"
+              : "尚未安装 onnxruntime（安装包约 25 MB），点击右侧按钮安装并下载权重";
+          }
+          toast(`已删除本地权重 ${modelName}.onnx。`);
+        } else {
+          t.textContent = "删除权重";
+          const msg = (delRes && delRes.error) || "删除本地权重失败。";
+          if (statusEl) statusEl.textContent = msg;
+          toast(msg, true);
+        }
         return;
       }
-      t.dataset.confirmArmed = "";
-      t.classList.remove("btn-primary");
-      t.textContent = isRedownload ? "正在重新下载…" : "正在安装依赖并下载…";
+      t.textContent = "正在下载权重…";
       t.disabled = true;
-      const statusEl = $("rembg-env-status");
-      if (statusEl) statusEl.textContent = "正在处理模型权重（可在右下角任务球查看实时进度）…";
-      toast(isRedownload ? "正在重新下载本机 AI 抠图权重…" : "已开始自动配置本机 AI 抠图，首次安装可能需要 1~3 分钟…");
+      if (statusEl) statusEl.textContent = "已启动后台下载（可在右下角任务球查看实时进度）…";
+      toast(`已开始下载 ${modelName} 权重，可先关闭弹窗在任务球查看进度…`);
       kickTaskPoll();
       const rembgProxy = ($("cfg-rembg-proxy") && $("cfg-rembg-proxy").value.trim()) || "";
-      const res = await apiPost("settings/rembg-prepare", {
+      const rembgSource = ($("cfg-rembg-source") && $("cfg-rembg-source").value) || "auto";
+      const startRes = await apiPost("settings/rembg-prepare", {
         rembg_model: modelName,
         rembg_proxy: rembgProxy,
-        force_redownload: isRedownload,
+        rembg_source: rembgSource,
+        force_redownload: false,
       });
-      await pollTaskStatus(true);
-      t.disabled = false;
-      if (res && res.ok) {
-        if (ui.schema) ui.schema.rembg_status = res;
-        if ($("cfg-cutout-mode")) $("cfg-cutout-mode").value = "rembg";
-        t.dataset.modelReady = "1";
-        t.textContent = "重新下载权重";
-        if (statusEl) statusEl.textContent = `环境已就绪（本地权重已缓存：${res.model_name || modelName}）`;
-        toast("本机 AI 抠图权重已就绪并自动启用。");
-      } else {
-        t.textContent = idleLabel;
-        const msg = (res && res.error) || "初始化失败。";
+      if (!startRes || !startRes.ok) {
+        t.disabled = false;
+        t.textContent = "下载 AI 权重";
+        const msg = (startRes && startRes.error) || "启动下载失败。";
         if (statusEl) statusEl.textContent = msg;
         toast(msg, true);
+        return;
       }
+      const taskId = startRes.task_id || "";
+      const pollLoop = async () => {
+        for (;;) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          const st = await apiGet("tasks/status");
+          if (!st || !st.ok) continue;
+          if (st.rembg_statuses && ui.schema) {
+            ui.schema.rembg_statuses = st.rembg_statuses;
+          }
+          const items = Array.isArray(st.items) ? st.items : [];
+          const tk = taskId
+            ? items.find((it) => it && it.id === taskId)
+            : items.find((it) => it && it.kind === "rembg_setup");
+          const curStatusEl = $("rembg-env-status");
+          const curBtn = $("btn-rembg-prepare");
+          if (!tk) continue;
+          if (tk.status === "running") {
+            if (curStatusEl && tk.stage) curStatusEl.textContent = tk.stage;
+            continue;
+          }
+          await pollTaskStatus(true);
+          if (tk.status === "done") {
+            if (ui.schema && st.rembg_statuses && st.rembg_statuses[modelName]) {
+              ui.schema.rembg_status = st.rembg_statuses[modelName];
+            }
+            if ($("cfg-cutout-mode")) $("cfg-cutout-mode").value = "rembg";
+            if (curBtn) {
+              curBtn.disabled = false;
+              curBtn.dataset.modelReady = "1";
+              curBtn.textContent = "删除权重";
+            }
+            if ($("cfg-cutout-badge")) $("cfg-cutout-badge").textContent = "本机 AI 就绪";
+            if (curStatusEl) curStatusEl.textContent = `环境已就绪（本地权重已缓存：${modelName}）`;
+            toast("本机 AI 抠图权重已就绪并自动启用。");
+          } else {
+            if (curBtn) {
+              curBtn.disabled = false;
+              curBtn.textContent = curBtn.dataset.modelReady === "1" ? "删除权重" : "下载 AI 权重";
+            }
+            const msg = tk.error || tk.stage || "权重下载失败。";
+            if (curStatusEl) curStatusEl.textContent = msg;
+            toast(msg, true);
+          }
+          break;
+        }
+      };
+      pollLoop();
       return;
     }
     if (t.id === "btn-test-remote-cutout") {
@@ -2070,8 +2231,14 @@ function bindGlobalEvents() {
       openTestShootModal();
       return;
     }
-    if (t.id === "btn-open-policy-modal") {
-      openPolicySecurityModal();
+    if (t.dataset.policyPage) {
+      const page = t.dataset.policyPage;
+      document.querySelectorAll("[data-policy-page]").forEach(btn => btn.setAttribute("aria-pressed", String(btn.dataset.policyPage === page)));
+      document.querySelectorAll("[data-policy-panel]").forEach(panel => { panel.hidden = panel.dataset.policyPanel !== page; });
+      return;
+    }
+    if (t.id === "btn-open-policy-modal" || t.id === "btn-open-portrait-settings") {
+      openPolicySecurityModal(t.id === "btn-open-portrait-settings" ? "portrait" : "daily");
       return;
     }
     if (t.id === "btn-quick-test-prov") {
@@ -2144,6 +2311,10 @@ function bindGlobalEvents() {
       return;
     }
     if (t.id === "btn-open-turnaround-modal") {
+      if (ui.profile?.scope_key && ui.profile.scope_key !== "default" && !ui.profile.id) {
+        toast("请先保存新角色档案，再生成配对参考图。", true);
+        return;
+      }
       // Snapshot unsaved profile field drafts so returning preserves user edits
       if ($("prof-name")) ui.profile.name = $("prof-name").value;
       if ($("prof-art-style")) ui.profile.art_style = $("prof-art-style").value;
@@ -2278,7 +2449,7 @@ function bindGlobalEvents() {
         return;
       }
       t.disabled = true;
-      toast("正在生成角色四视图，生成后由您决定是否加入图库…");
+      toast("正在生成四视图与正面头肩图…");
       kickTaskPoll();
       const res = await apiPost("profile/generate-ref", {
         scope_key: (ui.profile && ui.profile.scope_key) || "default",
@@ -2291,17 +2462,25 @@ function bindGlobalEvents() {
         reference_images: refPayloads,
         source_media_ids: libIds,
         save_to_profile: false,
+        include_headshot: true,
       });
       t.disabled = false;
       await pollTaskStatus(true);
       if (res && res.ok && res.media_id) {
         draft.resultMediaId = res.media_id;
+        draft.headshotId = res.headshot_media_id || "";
+        draft.pair = true;
         draft.stage = "result";
-        toast("角色四视图已生成，请预览后选择下载或加入图库。");
+        toast(res.warning || "参考图已生成，请预览后选择下载或加入图库。", !!res.warning);
         openTurnaroundModal();
       } else {
         toast((res && res.error) || "角色四视图生成失败。", true);
       }
+      return;
+    }
+    if (t.id === "btn-ta-download-headshot") {
+      const mid = ui.turnaroundDraft?.headshotId;
+      if (mid) await downloadMediaById(mid, `${ui.profile?.name || "character"}_headshot`);
       return;
     }
     if (t.id === "btn-ta-download") {
@@ -2311,6 +2490,7 @@ function bindGlobalEvents() {
     }
     const taReplacePick = t.closest("[data-ta-replace-pick]");
     if (taReplacePick) {
+      ui.turnaroundDraft.pair = !!$("ta-pair")?.checked;
       ui.turnaroundDraft.replaceTarget = taReplacePick.getAttribute("data-ta-replace-pick") || "";
       if ($("ta-set-primary")) ui.turnaroundDraft.setAsPrimary = $("ta-set-primary").checked;
       openTurnaroundModal();
@@ -2326,16 +2506,23 @@ function bindGlobalEvents() {
         return;
       }
       t.disabled = true;
+      const pairId = ($("ta-pair")?.checked ?? draft.pair) ? draft.headshotId : "";
       const res = await apiPost("profile/apply-ref", {
         scope_key: (ui.profile && ui.profile.scope_key) || "default",
         media_id: draft.resultMediaId,
+        headshot_media_id: pairId,
         replace_media_id: replaceId,
         set_as_primary: setPrimary,
       });
       t.disabled = false;
       if (res && res.ok && res.profile) {
+        if (!res.profile.ref_media_ids?.includes(draft.resultMediaId) ||
+            (pairId && res.profile.headshots?.[draft.resultMediaId] !== pairId)) {
+          toast("未确认参考图完整入库，请先下载保留原图，再重试。", true);
+          return;
+        }
         ui.profile = res.profile;
-        toast(isFull ? "已替换所选参考图。" : "已将新四视图加入人物参考图库。");
+        toast(pairId ? "四视图与正面头肩图已配对保存，共占 1 个名额。" : "四视图已单独保存。");
         openProfileModal();
         renderSettingsView();
       } else {
@@ -2413,6 +2600,7 @@ function bindGlobalEvents() {
         style_prompt: $("prof-style").value.trim(),
         negative_prompt: $("prof-negative").value.trim(),
         activate: true,
+        preserve_saved_refs: true,
       });
       if (res && res.ok) {
         ui.profile = res.profile;
@@ -2448,6 +2636,7 @@ function bindGlobalEvents() {
         api_key: "",
         api_key_configured: false,
         model: "",
+        default_resolution: "",
         default_quality: "",
         timeout_seconds: 120,
         proxy: "",
@@ -2599,16 +2788,22 @@ function bindGlobalEvents() {
           },
         },
         portrait_cutout: {
-          mode: ($("cfg-cutout-mode") && ["rembg", "remote"].includes($("cfg-cutout-mode").value)) ? $("cfg-cutout-mode").value : "chroma",
+          mode: ($("cfg-cutout-mode") && ["rembg", "remote", "native_transparent"].includes($("cfg-cutout-mode").value)) ? $("cfg-cutout-mode").value : "chroma",
           preserve_scene: $("cfg-cutout-preserve-scene") ? $("cfg-cutout-preserve-scene").checked : true,
-          rembg_model: ($("cfg-rembg-model") && $("cfg-rembg-model").value) || "isnet-anime",
+          rembg_model: "birefnet-general-lite",
           rembg_proxy: ($("cfg-rembg-proxy") && $("cfg-rembg-proxy").value.trim()) || "",
+          rembg_source: ($("cfg-rembg-source") && $("cfg-rembg-source").value) || "auto",
           remote_protocol: ($("cfg-cutout-remote-proto") && $("cfg-cutout-remote-proto").value) || "rembg_http",
           remote_url: ($("cfg-cutout-remote-url") && $("cfg-cutout-remote-url").value.trim()) || "",
           remote_api_key: ($("cfg-cutout-remote-key") && $("cfg-cutout-remote-key").value.trim()) || "__KEEP__",
           remote_model: ($("cfg-cutout-remote-model") && $("cfg-cutout-remote-model").value.trim()) || "",
           remote_proxy: ($("cfg-cutout-remote-proxy") && $("cfg-cutout-remote-proxy").value.trim()) || "",
           remote_timeout: Math.max(5, Math.min(180, Number(($("cfg-cutout-remote-timeout") && $("cfg-cutout-remote-timeout").value) || 45))),
+        },
+        image_denoise: {
+          level: ($("cfg-denoise-level") && ["light", "medium", "strong"].includes($("cfg-denoise-level").value)) ? $("cfg-denoise-level").value : "off",
+          apply_tryon: $("cfg-denoise-tryon") ? $("cfg-denoise-tryon").checked : true,
+          apply_photos: $("cfg-denoise-photos") ? $("cfg-denoise-photos").checked : false,
         },
         standalone_reply: {
           enabled: $("cfg-standalone-reply-enabled") ? $("cfg-standalone-reply-enabled").checked : true,
@@ -2619,7 +2814,7 @@ function bindGlobalEvents() {
       const res = await apiPost("settings/save", { settings: patch });
       if (res && res.ok) {
         ui.settings = res.settings;
-        toast("每日策略、合规提示词与 SOLIS 联动设置已保存。");
+        toast("衣橱偏好已保存。");
         closeModal();
         await refreshAllData();
       }
@@ -2635,6 +2830,7 @@ function bindGlobalEvents() {
         const enEl = card.querySelector(`.preset-enabled[data-preset="${m}"]`);
         const lblEl = card.querySelector(`.preset-label[data-preset="${m}"]`);
         const aspectEl = card.querySelector(`.preset-aspect[data-preset="${m}"]`);
+        const resEl = card.querySelector(`.preset-resolution[data-preset="${m}"]`);
         const qualityEl = card.querySelector(`.preset-quality[data-preset="${m}"]`);
         const promptEl = card.querySelector(`.preset-prompt[data-preset="${m}"]`);
         const descEl = card.querySelector(`.preset-action-desc[data-preset="${m}"]`);
@@ -2643,6 +2839,7 @@ function bindGlobalEvents() {
           builtin: isBuiltin,
           enabled: enEl ? enEl.checked : true,
           aspect_ratio: aspectEl ? aspectEl.value : (base.aspect_ratio || "3:4"),
+          resolution: resEl ? resEl.value : (base.resolution || ""),
           quality: qualityEl ? qualityEl.value : (base.quality || ""),
           system_prompt: promptEl ? promptEl.value.trim() : "",
           action_description: descEl ? descEl.value.trim() : (base.action_description || ""),
@@ -2670,6 +2867,7 @@ function bindGlobalEvents() {
         builtin: false,
         enabled: true,
         aspect_ratio: $("new-preset-aspect") ? $("new-preset-aspect").value : "3:4",
+        resolution: $("new-preset-resolution") ? $("new-preset-resolution").value : "",
         quality: $("new-preset-quality") ? $("new-preset-quality").value : "",
         system_prompt: sysPrompt,
         action_description: ($("new-preset-desc") ? $("new-preset-desc").value : "").trim(),
@@ -2755,6 +2953,7 @@ function bindGlobalEvents() {
       return;
     }
     if (t.id === "btn-cleanup-media") {
+      if (!window.confirm("将永久删除衣橱媒体目录中未被数据库引用的图片，并清空全部缩略图缓存。已保存的立绘及关联原图会保留，缩略图会按需重建。请等上传和生图任务结束后再操作。继续清理吗？")) return;
       const res = await apiPost("media/cleanup", {});
       if (res && res.ok) {
         toast(`媒体维护完成：已清理孤儿文件 ${res.removed} 项，保留有效资产 ${res.kept} 项。`);
@@ -3173,9 +3372,28 @@ function bindGlobalEvents() {
       await fetchJournalPage(1);
       renderJournalView();
     } else if (t.id === "cfg-cutout-mode") {
-      if ($("cfg-cutout-preserve-wrap")) $("cfg-cutout-preserve-wrap").classList.toggle("hidden", t.value === "chroma");
+      if ($("cfg-cutout-native-box")) $("cfg-cutout-native-box").classList.toggle("hidden", t.value !== "native_transparent");
+      if ($("cfg-cutout-preserve-wrap")) $("cfg-cutout-preserve-wrap").classList.toggle("hidden", t.value !== "rembg" && t.value !== "remote");
       if ($("cfg-cutout-rembg-box")) $("cfg-cutout-rembg-box").classList.toggle("hidden", t.value !== "rembg");
       if ($("cfg-cutout-remote-box")) $("cfg-cutout-remote-box").classList.toggle("hidden", t.value !== "remote");
+      const badge = $("cfg-cutout-badge");
+      if (badge) {
+        const selModel = "birefnet-general-lite";
+        const rMap = (ui.schema && ui.schema.rembg_statuses) || {};
+        const rSt = rMap[selModel] || (ui.schema && ui.schema.rembg_status) || {};
+        badge.textContent =
+          t.value === "native_transparent"
+            ? "原生透明"
+            : t.value === "remote"
+              ? "远程服务"
+              : t.value === "rembg"
+                ? (rSt.model_ready ? "本机 AI 就绪" : "待下载权重")
+                : "智能幕布";
+        badge.className = `status-pill ${t.value !== "chroma" ? "status-linked" : "status-muted"}`;
+      }
+    } else if (t.id === "cfg-denoise-level") {
+      if ($("cfg-denoise-time")) $("cfg-denoise-time").textContent = denoiseHint(t.value);
+      if ($("cfg-denoise-scope-wrap")) $("cfg-denoise-scope-wrap").classList.toggle("hidden", t.value === "off");
     } else if (t.id === "cfg-standalone-reply-enabled") {
       if ($("cfg-standalone-llm-wrap")) $("cfg-standalone-llm-wrap").classList.toggle("hidden", !t.checked);
     } else if (t.id === "cfg-standalone-reply-llm") {

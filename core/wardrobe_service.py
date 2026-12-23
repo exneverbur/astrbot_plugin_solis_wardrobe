@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 import json
 import random
 import re
@@ -21,14 +22,26 @@ from ..providers.image_provider import (
 )
 from .collage import (
     choose_optimal_chroma_screen,
+    measure_screen_risks,
+    render_tryon_layout,
+    portrait_sizes,
+    pad_portrait_canvas,
+    restore_portrait_details,
+    TRYON_LAYOUTS,
     compute_collage_fingerprint,
     crop_portrait_detail_zones,
+    denoise_anime_l0_bytes,
+    image_work_observer,
+    validate_native_portrait,
     extract_dominant_color_family,
     get_rembg_status,
+    check_local_cutout_memory,
     keyout_portrait_background_rgba,
+    MissingPortraitScreen,
     keyout_portrait_remote_async,
     keyout_portrait_with_rembg,
     merge_ai_person_mask_with_chroma,
+    merge_ai_person_mask_with_neutral_backdrop,
     render_outfit_collage_bytes,
     render_portrait_sheet_template_bytes,
     slice_knolling_grid_bytes,
@@ -40,6 +53,7 @@ from .constants import (
     DEFAULT_SAFETY_ANCHOR_TEMPLATE,
     DEFAULT_SAFETY_REPLACEMENTS,
     DEFAULT_TRYON_PROMPT,
+    LEGACY_TRYON_PROMPT,
     PHOTO_MODES,
     POSTER_STYLES,
     PROFILE_ART_STYLE_DEFAULTS,
@@ -159,6 +173,87 @@ def _build_identity_anchor(
     return tmpl.replace("{gender_desc}", gender_desc).replace("{style_desc}", style_desc)
 
 
+def _compose_tryon_prompt(
+    *, profile: dict, settings: dict, art_plan: str, item_lines: list[str], extra_note: str,
+    layout: str, headshot: bool, surf: bool, backdrop: str, screen_spec: str,
+) -> str:
+    """One prompt for rendering and history. Never truncate user text to meet a budget."""
+    safety = settings.get("safety_prompt") or {}
+
+    def clean(text: str) -> str:
+        return _sanitize_prompt_safety(text, safety)
+
+    base = str(settings.get("tryon_prompt") or "").strip()
+    if not base or base in (DEFAULT_TRYON_PROMPT, LEGACY_TRYON_PROMPT) or "抠像幕布" not in base or any(
+        old in base for old in ("浅暖灰", "学院书架与樱花瓣", "精二")
+    ):
+        base = DEFAULT_TRYON_PROMPT
+    elif backdrop != "chroma":
+        base = base.replace("外围四周保持绝对纯净平坦的高饱和单色抠像幕布（颜色严格遵照下方【抠像幕布底色要求】）",
+                            "外围按下方背景要求处理")
+
+    # Keep the user's copy, including negations, if the planner echoes it verbatim.
+    note = clean(extra_note)
+    plan = clean(art_plan)
+    if note and (plan == "局部置景：" + note or plan.startswith("局部置景：" + note + "\n")):
+        plan = "按用户指定场景" + plan[len("局部置景：" + note):]
+    # The matte is an output format, not an artistic preference. Keep its exact
+    # color at both ends of the prompt, outside the user's scene description.
+    native = backdrop == "native"
+    if native:
+        screen = "【原生透明背景要求】输出带 Alpha 的 PNG，外围完全透明，不画底色或棋盘格。"
+        fill = "透明区域"
+    elif backdrop == "neutral":
+        screen = "【纯净画室底色要求】均匀浅灰白底（#EAEAEF），无渐变、阴影或彩色幕布。"
+        fill = "#EAEAEF 浅灰白纯底"
+    else:
+        screen = screen_spec
+        color = re.search(r"#[0-9A-Fa-f]{6}", screen_spec)
+        fill = (color[0] if color else "指定颜色") + " 纯色抠像幕布"
+    parts = [
+        f"【构图优先】制作可独立抠出的立绘素材，不是满幅场景插画。先用{fill}铺满画布，再在中央绘制前景。",
+        screen,
+        "无景只画人物；极简、留空或特殊构图按用户要求。其余画微景浮岛，人物与华丽多层次局部主题置景连成一体。"
+        f"四角全空（只保留{fill}），左右各留12%、上下各留10%，空间不足整体退镜，不裁顶或截脚。",
+        _build_identity_anchor(profile, safety), _art_style_medium_hint(profile), clean(base),
+    ]
+    if headshot:
+        parts.append("图1定全身体态，图2头肩特写定五官与发丝笔触。")
+    if layout:
+        parts.append(
+            f"【空间构图·{TRYON_LAYOUTS[layout]}】末图外围对应{fill}，中央深灰代表人物（高约六成）、浅灰代表主景，灰块换成画面内容，前一张是穿搭拼图。"
+            "主景略高于帽顶，顶缘两端完整；底部连同近景自然收口。"
+            + ("下方曲线宽面是海浪，不是桥板。" if surf else "")
+        )
+    parts.extend([
+        "本套穿搭清单：\n" + clean("\n".join(item_lines)),
+        "【本次专属置景与光影策划】\n" + plan,
+        "【前后景关系】需要衬发时，从头顶、左右最外侧飞发至最低发梢都衬在连续实景前，发缝透景，不添贴头背板。",
+        "【体态与动作】中长焦，保持头身比与髋膝踝位置，腿部自然收放，不提腰拉腿。双腿默认不交叉，鞋底有支撑。"
+        "左右肩各接一臂，肘腕连贯，每侧仅一只手、一个落点。双手撑座时膝上留空，手套只戴在手上，遮挡的手指不必露出。",
+        "【面部】保留眼睑、睫毛、虹膜高光与鼻唇明暗，不磨皮。",
+    ])
+    if str(profile.get("art_style") or "").strip() != "realistic":
+        parts.append("【发丝精绘】保留分缝、扎法、长度与卷度，不照描参考图的简化发束。明暗塑造蓬松体积，细线疏密错落、发梢收尖，避免等宽绳状轮廓与塑料高光。")
+    preferences = [
+        f"- {label}：{value}" for label, value in (
+            ("人物外貌特征", clean(profile.get("appearance_text") or "")),
+            ("画面风格基调", clean(profile.get("style_prompt") or "")),
+            ("用户指定场景与画面偏好", note),
+        ) if value
+    ]
+    if preferences:
+        parts.extend(["【用户偏好】人物、服饰和岛内置景以此为最高优先级，不改变外围输出格式。", *preferences])
+    if not native:
+        parts.append("【前景与底色分离】底色仅用于外围和真镂空，不参与光照反射。边缘与高光尽量避开底色及其相近色，不加描边。半透明材质仍是完整连续的前景，透出后方色彩与结构。光尘、水花附着实景，不散落。")
+    parts.append(
+        f"【最终输出】四条边、四角及岛外所有空隙必须是连续的{fill}，完整包围人物与置景。"
+        "天空、远景、海水、建筑和光影都不得铺到画布边缘。"
+        + ("保留真实 Alpha 通道。" if native else "外围每处同一色值，无纹理、渐变或投影。")
+    )
+    return "\n".join(part for part in parts if part)
+
+
 def _mime_for_media(media_id: str) -> str:
     low = str(media_id or "").lower()
     if low.endswith(".jpg") or low.endswith(".jpeg"):
@@ -178,6 +273,34 @@ def _parse_temperature_c(weather_text: str) -> float | None:
     return sum(nums) / len(nums)
 
 
+def _neutralize_transparency(raw: bytes) -> bytes:
+    import io
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as img:
+        rgba = img.convert("RGBA")
+        canvas = Image.new("RGB", rgba.size, "#EAEAEF")
+        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def _portrait_preview(data: bytes) -> bytes:
+    """Keep the entire frame for normalized crop coordinates; matte against ivory."""
+    import io
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as image:
+        image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        rgba = image.convert("RGBA")
+        canvas = Image.new("RGB", image.size, (250, 248, 245))
+        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+
 class WardrobeService:
     """Unified service for standalone and SOLIS-connected wardrobe workflows."""
 
@@ -192,6 +315,12 @@ class WardrobeService:
         self.media = media
         self.models_dir = self.media.root_dir.parent / "models"
         self._max_concurrency = max(1, int(max_concurrency))
+        self._image_slots = asyncio.Condition()
+        self._images_running = 0
+        self._image_waiters = []
+        self._pixel_slot = asyncio.Lock()
+        self._pixel_waiters = []
+        self.denoise_samples = self.storage.kv_get("denoise_samples_v1", {})
         self._photo_provider_cache: tuple[str, RelayImageProvider] | None = None
         self._extract_provider_cache: tuple[str, RelayImageProvider] | None = None
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -202,8 +331,10 @@ class WardrobeService:
         self.astrbot_vision_callback: Callable[[str, str, str], Awaitable[str]] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._tasks: dict[str, dict[str, Any]] = {}
-        self._last_tryon_pose: str = ""
+        self._recent_shots: list[tuple[str, str]] = []
+        self._recent_pose_text: list[str] | None = None
         self._recent_tryon_scenes: list[str] = []
+        self._recent_layouts: list[str] = []
         self._last_purge_ts: float = 0.0
 
     def _start_task(
@@ -227,6 +358,8 @@ class WardrobeService:
             "detail": str(detail),
             "error": "",
             "created_at": now,
+            "timings_seconds": {},
+            "active_steps": {},
             "updated_at": now,
             "finished_at": 0.0,
         }
@@ -292,7 +425,99 @@ class WardrobeService:
             key=lambda x: x["updated_at"],
             reverse=True,
         )
-        return (running + finished)[: max(1, int(limit))]
+        items = (running + finished)[: max(1, int(limit))]
+        now = time.monotonic()
+        for item in items:
+            item["elapsed_seconds"] = round((item["finished_at"] or time.time()) - item["created_at"], 1)
+            item["timings_seconds"] = dict(item["timings_seconds"])
+            item["active_steps"] = {k: round(now - start, 1) for k, start in item["active_steps"].items()} if item["status"] == "running" else {}
+            if item["id"] in self._image_waiters:
+                item["stage"] = f"等待生图名额 · 排队第 {self._image_waiters.index(item['id']) + 1} 位"
+            elif item.get("waiting_for") and item["status"] == "running":
+                item["stage"] = "等待本地处理 · " + item["waiting_for"]
+                if item["id"] in self._pixel_waiters:
+                    item["stage"] += f" · 前方 {self._pixel_waiters.index(item['id']) + 1} 项"
+        return items
+
+    async def _timed(self, tid, name, work):
+        task = self._tasks[tid]
+        timings = task["timings_seconds"]
+        active = task["active_steps"]
+        started = time.monotonic()
+        active[name] = started
+        wait_key = name + "等待"
+        previous = timings.get(wait_key, 0)
+        try:
+            return await work
+        except asyncio.CancelledError:
+            if task["status"] == "running":
+                self._finish_task(tid, ok=False, stage="任务已取消")
+            raise
+        finally:
+            active.pop(name, None)
+            duration = time.monotonic() - started - (timings.get(wait_key, 0) - previous)
+            timings[name] = round(max(0., duration) + timings.get(name, 0), 2)
+
+    async def _local_pixels(self, tid, name, fn, *args, **kwargs):
+        task = self._tasks.get(tid)
+        if task is None:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        loop = asyncio.get_running_loop()
+        queued = time.monotonic()
+        wait_key = name + "等待"
+        active = task["active_steps"]
+        timings = task["timings_seconds"]
+        closed = False
+
+        def update(state, when):
+            if task["status"] != "running" or closed:
+                return
+            if state == "waiting":
+                task["waiting_for"] = name
+                active.pop(name, None)
+                active[wait_key] = queued
+            elif state == "running":
+                task.pop("waiting_for", None)
+                active.pop(wait_key, None)
+                active[name] = when
+                timings[wait_key] = round(timings.get(wait_key, 0) + when - queued, 2)
+            else:
+                active.pop(name, None)
+
+        def observe(state, when):
+            if not closed and not loop.is_closed():
+                loop.call_soon_threadsafe(update, state, when)
+
+        # Queue before dispatch so a batch cannot occupy every AstrBot executor
+        # thread waiting for the memory guard. The worker still owns its RLock.
+        self._pixel_waiters.append(tid)
+        if self._pixel_slot.locked():
+            update("waiting", queued)
+        token = image_work_observer.set(observe)
+        try:
+            async with self._pixel_slot:
+                self._pixel_waiters.remove(tid)
+                return await asyncio.to_thread(fn, *args, **kwargs)
+        finally:
+            closed = True
+            if tid in self._pixel_waiters:
+                self._pixel_waiters.remove(tid)
+            image_work_observer.reset(token)
+            task.pop("waiting_for", None)
+            active.pop(wait_key, None)
+
+    async def _denoise(self, tid, data, level):
+        result = await self._timed(tid, "去噪", self._local_pixels(
+            tid, "去噪", denoise_anime_l0_bytes, data, level=level,
+            preserve_lines=self._tasks[tid]["kind"] in ("tryon", "recut")))
+        timing = self._tasks[tid]["timings_seconds"]
+        sample = [timing["去噪"], timing.get("去噪等待", 0)]
+        self.denoise_samples[level] = (self.denoise_samples.get(level, []) + [sample])[-10:]
+        try:
+            self.storage.kv_set("denoise_samples_v1", self.denoise_samples)
+        except Exception:
+            logging.getLogger(__name__).warning("未能保存去噪耗时", exc_info=True)
+        return result
 
     def clear_finished_tasks(self) -> int:
         keys = [k for k, v in self._tasks.items() if v.get("status") != "running"]
@@ -352,21 +577,54 @@ class WardrobeService:
         setattr(self, cache_attr, (sig, inst))
         return inst
 
+    def _image_limit(self) -> int:
+        runtime = self.storage.get_settings().get("runtime") or {}
+        return max(1, min(8, int(runtime.get("max_concurrency") or self._max_concurrency)))
+
+    async def notify_image_limit_changed(self) -> None:
+        async with self._image_slots:
+            self._image_slots.notify_all()
+
+    async def _generate_for_task(self, tid, role, req):
+        return await self._timed(tid, "生图", self._generate_image_with_failover(role, req, tid=tid))
+
     async def _generate_image_with_failover(
-        self,
-        role: str,
-        req: ImageGenRequest,
+        self, role: str, req: ImageGenRequest, *, tid: str = "",
     ) -> ImageGenResult:
-        """Execute image generation across priority-ordered enabled providers with automatic failover."""
-        settings = self.storage.get_settings()
-        raw_runtime = settings.get("runtime") or {}
-        conc = max(1, int(raw_runtime.get("max_concurrency") or self._max_concurrency or 2))
+        # FIFO across all channels; cancellations must wake the new head.
+        ticket = tid or uuid.uuid4().hex
+        task = self._tasks.get(tid)
+        async with self._image_slots:
+            self._image_waiters.append(ticket)
+            start = time.monotonic()
+            if task:
+                task["active_steps"].pop("生图", None)
+                task["active_steps"]["生图等待"] = start
+            try:
+                await self._image_slots.wait_for(lambda: self._image_waiters[0] == ticket and self._images_running < self._image_limit())
+                self._images_running += 1
+            finally:
+                self._image_waiters.remove(ticket)
+                self._image_slots.notify_all()
+                if task:
+                    task["active_steps"].pop("生图等待", None)
+                    task["active_steps"]["生图"] = time.monotonic()
+                    timings = task["timings_seconds"]
+                    timings["生图等待"] = round(timings.get("生图等待", 0) + time.monotonic() - start, 2)
+        try:
+            return await self._try_image_providers(role, req)
+        finally:
+            async with self._image_slots:
+                self._images_running -= 1
+                self._image_slots.notify_all()
+
+    async def _try_image_providers(self, role: str, req: ImageGenRequest) -> ImageGenResult:
         pool = self._photo_pool_configs(role)
         errors: list[str] = []
         last_res: ImageGenResult | None = None
         for idx, cfg in enumerate(pool):
             label = str(cfg.get("name") or cfg.get("model") or f"供应商#{idx + 1}").strip()
-            provider = RelayImageProvider(ProviderConfig.from_dict(cfg), max_concurrency=conc)
+            provider = RelayImageProvider(ProviderConfig.from_dict(cfg))
             try:
                 res = await provider.generate(req)
             except Exception as exc:
@@ -394,7 +652,7 @@ class WardrobeService:
         providers = settings.get("providers") or {}
         return dict(providers.get("vision") or {})
 
-    async def _call_vision(self, prompt: str, media_id: str, *, required: bool = False) -> str:
+    async def _call_vision(self, prompt: str, media_id: str | bytes, *, required: bool = False) -> str:
         """Call explicitly configured multimodal vision model (AstrBot provider or custom OpenAI Vision)."""
         cfg = self._vision_cfg()
         source = str(cfg.get("source") or "astrbot").strip()
@@ -408,6 +666,14 @@ class WardrobeService:
                 if required:
                     raise RuntimeError("当前运行环境未挂载 AstrBot 模型调用通道。")
                 return ""
+            if isinstance(media_id, bytes):
+                import tempfile
+                from pathlib import Path
+                preview = await asyncio.to_thread(_portrait_preview, media_id)
+                with tempfile.TemporaryDirectory(prefix="wardrobe-preview-") as folder:
+                    path = Path(folder) / "portrait.jpg"
+                    path.write_bytes(preview)
+                    return await self.astrbot_vision_callback(pid, prompt, str(path))
             local_path = str(self.media.resolve_path(media_id))
             return await self.astrbot_vision_callback(pid, prompt, local_path)
 
@@ -418,7 +684,12 @@ class WardrobeService:
             if required:
                 raise RuntimeError("自定义多模态视觉理解接口尚未填写完整，请先补全基地址、密钥与模型标识。")
             return ""
-        data_url = self.media.read_data_url(media_id, thumb_px=768)
+        if isinstance(media_id, bytes):
+            import base64
+            preview = await asyncio.to_thread(_portrait_preview, media_id)
+            data_url = "data:image/jpeg;base64," + base64.b64encode(preview).decode("ascii")
+        else:
+            data_url = self.media.read_data_url(media_id, thumb_px=768)
         return await describe_image_via_vision(cfg, prompt=prompt, image_data_url=data_url)
 
     # ---------------- Profile ----------------
@@ -475,8 +746,9 @@ class WardrobeService:
         extra_note: str = "",
         set_as_primary: bool = False,
         save_to_profile: bool = True,
+        include_headshot: bool = True,
     ) -> dict[str, Any]:
-        """Generate a 4-view studio turnaround reference sheet from persona text and/or reference images."""
+        """Generate a turnaround and optional paired headshot; preview never edits the profile."""
         req_scope = str(scope_key or "default").strip() or "default"
         profile = self.storage.get_profile(req_scope, resolve_active=(req_scope == "default"))
         eff_style = str(art_style or profile.get("art_style") or "anime").strip()
@@ -536,15 +808,20 @@ class WardrobeService:
 
         tid = self._start_task(
             "profile_ref",
-            f"生成角色四视图 · {profile.get('name', '默认形象')}",
+            f"生成角色四视图{'与正面头肩图' if include_headshot else ''} · {profile.get('name', '默认形象')}",
             stage=mode_hint,
             progress=25,
         )
         try:
+            detail = (
+                "保持原有发型轮廓、发色、分缝、扎点与左右发饰位置。用连贯明暗表现发量，"
+                "从发根到发尾疏密有别，细束自然交叠收尖，保留微小散发和透光层次，不把卷发概括成等宽硬边带状闭环。"
+                "保留虹膜层次、睫毛、柔和肤色过渡和细微高光，不磨皮或过度锐化。"
+            )
             prompt_parts: list[str] = []
             if src_image_refs:
                 prompt_parts.append(
-                    "【以图生四视图一致性约束】请 100% 严格忠实于附带人物原始参考图的原有画风、线条笔触、上色技法、"
+                    "【以图生四视图一致性约束】如原稿包含局部特写与多视角，以正脸特写确定五官，以全身确定体态与发长；只选同一造型，不混合备选发型，不复制拼版。忠实于原有画风、线条笔触、上色技法、"
                     "头身比例、面部五官神态、发色层次、刘海轮廓、身体/腿部纹案特征及所有发饰配件，"
                     "切勿擅自改变原图画风、拉长身形或替换/新增发饰；将原参考图人物以全身站姿延展补全为正、3/4 侧、正侧、背四个视角。"
                 )
@@ -558,10 +835,13 @@ class WardrobeService:
                 "2. 四分之三微侧身全身站姿（展示立体发丝与发饰佩戴效果）；\n"
                 "3. 正侧面全身站姿（清晰展示头身比例与后脑发型轮廓）；\n"
                 "4. 背面全身站姿（展示背面长发/发尾及肩背轮廓）。\n\n"
-                "严格保持四个视角人物面容、发色挑染、瞳色、头身比例与画风完全统一；"
+                "固定平视机位与比例，让同一人原地依次转至 0°、45°、90°、180°，不要用镜像代替旋转。四人等距不交叠，头顶脚底留少量边距，充分利用画幅。"
+                "四个视角瞳色、脸型、肩宽、腰线、膝高与发尾长度一致，非对称标记始终在角色自身同一侧。双臂自然微离躯干，手指放松，双脚完整着地。"
+                "保留膝盖、锁骨和关节处的柔和体积阴影及原有纹理。"
                 "统一穿着素雅整洁的日常简约休闲常服（纯白色宽松圆领棉质T恤、浅灰色及膝休闲短裤与白色简约运动鞋），方便后续替换服装；"
                 "采用纯净柔和的浅暖灰棚拍纯色背景（#F4F2EE），光线柔和均匀，无多余道具、无文字标签、无字幕、无网格分隔线、无水印。"
             )
+            prompt_parts.append(detail)
             user_entries: list[tuple[str, str]] = []
             if safe_desc:
                 user_entries.append(("角色外貌与人设特征", safe_desc))
@@ -579,23 +859,50 @@ class WardrobeService:
             )
             eff_neg = neg if (neg and not src_image_refs) else (neg or neg_default)
 
-            self._update_task(tid, progress=55, stage="生图模型渲染角色四视图中")
-            res = await self._generate_image_with_failover(
-                "photo",
-                ImageGenRequest(
-                    prompt="\n\n".join(p for p in prompt_parts if p),
-                    negative_prompt=eff_neg,
-                    aspect_ratio="16:9",
-                    references=src_image_refs,
-                ),
-            )
+            async def sheet() -> ImageGenResult:
+                return await self._generate_for_task(tid, "photo", ImageGenRequest(
+                    prompt="\n\n".join(prompt_parts), negative_prompt=eff_neg,
+                    aspect_ratio="16:9", references=src_image_refs,
+                ))
+
+            async def headshot(inputs: list[ImageReference]) -> str:
+                prompt = "\n\n".join(filter(None, [
+                    "生成独立单人正面头肩特写，只画一个人。参考图如含多视角或多款发型，选正面全身对应的发型，优先参照同款正脸特写的五官和笔触。"
+                    "眼平正视镜头，头不歪不转，双眼清楚，神情自然。完整保留头顶和发饰，顶部少量留白，下边缘止于肩线，长发自然延伸出下沿，无需展示发尾。"
+                    "只露素白圆领衣领与肩部，浅暖灰纯底，柔和均匀布光。忠实还原同一角色的脸型、眼距、瞳色、五官比例和原画质感，不复制原稿排版。",
+                    detail, "角色资料（仅参考外貌与画风）：" + "；".join(value for _, value in user_entries) if user_entries else "",
+                    "以上描述仅提取与头肩有关的身份和画风细节，不为展示服装、下肢或其他视角而缩小人脸。",
+                ]))
+                req = ImageGenRequest(prompt=prompt, negative_prompt="，".join(filter(None, [neg, "多人，拼图，全身，侧脸，裁掉头顶，文字，水印"])),
+                                      aspect_ratio="1:1", references=inputs)
+                # Use an independent FIFO ticket so concurrent requests do not share task timings.
+                try:
+                    result = await self._timed(tid, "头肩图", self._generate_image_with_failover("photo", req))
+                    if result.ok and result.image_bytes:
+                        return self.media.save_bytes("refs", result.image_bytes)
+                except Exception:
+                    logging.getLogger(__name__).warning("正面头肩图生成失败，保留四视图", exc_info=True)
+                return ""
+
+            self._update_task(tid, progress=45, stage="绘制角色四视图与正面头肩图" if include_headshot else "绘制角色四视图")
+            portrait = ""
+            if include_headshot and src_image_refs:
+                res, portrait = await asyncio.gather(sheet(), headshot(src_image_refs))
+            else:
+                res = await sheet()
             if not res.ok:
                 raise RuntimeError(res.error or "人物四视图参考图生成失败。")
-
             mid = self.media.save_bytes("refs", res.image_bytes)
+            if include_headshot and not src_image_refs:
+                self._update_task(tid, progress=72, stage="依据四视图绘制正面头肩图")
+                portrait = await headshot([ImageReference(label="同一角色四视图", raw_bytes=self.media.read_bytes(mid), mime=_mime_for_media(mid))])
+            if portrait == mid:
+                portrait = ""
+            warning = "头肩图未能生成，仅保留四视图。" if include_headshot and not portrait else ""
+            result_ids = {"media_id": mid, "headshot_media_id": portrait, "warning": warning}
             if not save_to_profile:
-                self._finish_task(tid, ok=True, stage="人物四视图已生成", detail="等待确认是否加入参考图库")
-                return {"profile": profile, "media_id": mid, "saved_to_profile": False}
+                self._finish_task(tid, ok=True, stage="角色参考图已生成", detail=warning or "等待确认是否加入参考图库")
+                return {"profile": profile, **result_ids, "saved_to_profile": False}
 
             refs = [*list(profile.get("ref_media_ids") or []), mid][-3:]
             primary = mid if set_as_primary else str(profile.get("primary_ref_media_id") or "").strip()
@@ -612,10 +919,10 @@ class WardrobeService:
                     "negative_prompt": neg if neg else profile.get("negative_prompt", ""),
                     "ref_media_ids": refs,
                     "primary_ref_media_id": primary,
-                }
+                }, pair=(mid, portrait),
             )
-            self._finish_task(tid, ok=True, stage="人物四视图已入库", detail="角色四视图已保存")
-            return {"profile": updated, "media_id": mid, "saved_to_profile": True}
+            self._finish_task(tid, ok=True, stage="人物四视图已入库", detail=warning or ("四视图与头肩图已配对保存" if portrait else "角色四视图已保存"))
+            return {"profile": updated, **result_ids, "saved_to_profile": True}
         except Exception as exc:
             self._finish_task(tid, ok=False, stage="参考图生成失败", error=str(exc))
             raise
@@ -685,7 +992,7 @@ class WardrobeService:
             if user_block:
                 prompt = f"{prompt}\n\n{user_block}"
 
-            res = await self._generate_image_with_failover(
+            res = await self._generate_for_task(tid,
                 "extract",
                 ImageGenRequest(
                     prompt=prompt,
@@ -763,7 +1070,7 @@ class WardrobeService:
             user_block = _format_user_prompt_block([("单品生成描述", desc)])
             prompt = f"{base_prompt}\n\n{user_block}" if user_block else base_prompt
 
-            res = await self._generate_image_with_failover(
+            res = await self._generate_for_task(tid,
                 "extract",
                 ImageGenRequest(
                     prompt=prompt,
@@ -1137,7 +1444,7 @@ class WardrobeService:
                 if source_bytes
                 else []
             )
-            gen_res = await self._generate_image_with_failover(
+            gen_res = await self._generate_for_task(tid,
                 "extract",
                 ImageGenRequest(
                     prompt=grid_prompt,
@@ -1261,7 +1568,7 @@ class WardrobeService:
             if user_block:
                 prompt = f"{prompt}\n\n{user_block}"
 
-            res = await self._generate_image_with_failover(
+            res = await self._generate_for_task(tid,
                 "extract",
                 ImageGenRequest(
                     prompt=prompt,
@@ -1353,7 +1660,7 @@ class WardrobeService:
             if user_block:
                 prompt_sections.append(user_block)
 
-            res = await self._generate_image_with_failover(
+            res = await self._generate_for_task(tid,
                 "photo",
                 ImageGenRequest(
                     prompt="\n\n".join(s for s in prompt_sections if s),
@@ -1365,7 +1672,15 @@ class WardrobeService:
             if not res.ok:
                 raise RuntimeError(res.error or "快速试穿生图失败。")
 
-            photo_mid = self.media.save_bytes("photos", res.image_bytes)
+            photo_bytes = res.image_bytes
+            denoise_cfg = self.storage.get_settings().get("image_denoise") or {}
+            d_level = str(denoise_cfg.get("level") or "off").strip().lower()
+            if d_level in ("light", "medium", "strong") and bool(denoise_cfg.get("apply_photos", False)):
+                try:
+                    photo_bytes = await self._denoise(tid, photo_bytes, d_level)
+                except Exception:
+                    pass
+            photo_mid = self.media.save_bytes("photos", photo_bytes)
             active = self.storage.get_active_outfit(scope_key)
             record = self.storage.add_photo(
                 session_id=session_id,
@@ -1477,18 +1792,23 @@ class WardrobeService:
         outfit["collage_fingerprint"] = fp
         return cid
 
-    def _collect_profile_references(self, profile: dict[str, Any]) -> list[ImageReference]:
+    def _collect_profile_references(self, profile: dict[str, Any], *, use_headshot: bool = True) -> list[ImageReference]:
         refs: list[ImageReference] = []
         primary = str(profile.get("primary_ref_media_id") or "").strip()
         ordered_ids: list[str] = []
         if primary:
             ordered_ids.append(primary)
+        portrait = (profile.get("headshots") or {}).get(primary) if use_headshot else None
+        if portrait and self.media.exists(primary) and self.media.exists(portrait):
+            ordered_ids.append(portrait)
         for mid in profile.get("ref_media_ids") or []:
             if mid and mid not in ordered_ids:
                 ordered_ids.append(mid)
         for idx, mid in enumerate(ordered_ids[:2]):
             if self.media.exists(mid):
                 label = "角色主形象参考图" if idx == 0 else "角色辅助视角参考图"
+                if mid == portrait:
+                    label = "角色正面头肩细节参考图"
                 refs.append(
                     ImageReference(
                         label=label,
@@ -1616,26 +1936,32 @@ class WardrobeService:
 
     async def _analyze_portrait_cut_and_poster(
         self,
-        media_id: str,
+        media_id: str | bytes,
         outfit: dict[str, Any],
+        *,
+        reuse_copy: bool = False,
     ) -> tuple[dict[str, list[float]], dict[str, Any]]:
-        """In one VLM call, locate detail crops AND generate poster title, English copy & styling."""
-        outfit_ctx = f"{outfit.get('name', '')}：{outfit.get('description', '')}".strip("：")
+        """Locate crops on the new image; request poster copy only for an untitled outfit."""
         prompt = (
-            "这是一幅包含「人物 + 主题微景」的时装画报立绘（参考穿搭："
-            f"{outfit_ctx}）。请在同一次返回中完成两项任务：\n"
-            "【任务A：局部细节坐标】识别图中人物三个关键细节区域的归一化坐标框 [x0, y0, x1, y1]（0.0~1.0，左上角为原点）：\n"
+            "【局部细节坐标】识别图中人物三个关键细节区域的归一化坐标框 [x0, y0, x1, y1]（0.0~1.0，左上角为原点）：\n"
             "- face：头部、发型发饰与面部妆容特写范围（略带颈部领口）；\n"
             "- attire：肩部以下至大腿上方的服装主体；\n"
             "- lower：膝盖上下至脚底的腿部、袜类与鞋履完整范围。\n"
-            "【任务B：画报主题文案与排版建议】结合服装款式与微景氛围，提炼一组时装画报排版要素：\n"
-            "- theme_zh：1~5 个汉字的诗意或时尚主题短名（禁止标点与空格，如「莓云眠」「绣云鹤」「白昼序」「暮色行」）；\n"
-            "- theme_en：1~4 个全大写英文主题词（如「CLOUD BERRY」「CELESTIAL CRANE」「VELVET NOON」）；\n"
-            "- keywords：2~3 个全大写英文关键词数组（如 [\"SOFT\",\"COZY\"]）；\n"
-            "- poster_style：从 editorial_bold（现代机能/锋锐通勤）、romantic_serif（甜美少女/居家/礼服/复古）、oriental_ink（新中式/东方/和风）中选最契合的一项；\n"
-            "- accent_hex：1 个与服装主点缀色呼应的十六进制颜色（如 #E5989B）。\n"
-            '仅输出合法 JSON：{"face":[x0,y0,x1,y1],"attire":[x0,y0,x1,y1],"lower":[x0,y0,x1,y1],'
-            '"theme_zh":"...","theme_en":"...","keywords":["...","..."],"poster_style":"...","accent_hex":"#..."}'
+        )
+        outfit_ctx = f"{outfit.get('name', '')}：{outfit.get('description', '')}".strip("：")
+        prompt += f"参考穿搭：{outfit_ctx}。根据这张新图的置景、氛围和光线选择画报风格与配色。\n"
+        fields = '{"face":[x0,y0,x1,y1],"attire":[x0,y0,x1,y1],"lower":[x0,y0,x1,y1],'
+        if not reuse_copy:
+            prompt += (
+                "- theme_zh：1~5 个汉字的诗意或时尚主题短名（禁止标点与空格，如「莓云眠」「绣云鹤」「白昼序」「暮色行」）；\n"
+                "- theme_en：1~4 个全大写英文主题词（如「CLOUD BERRY」「CELESTIAL CRANE」「VELVET NOON」）；\n"
+                '- keywords：2~3 个全大写英文关键词数组（如 ["SOFT","COZY"]）；\n'
+            )
+            fields += '"theme_zh":"...","theme_en":"...","keywords":["...","..."],'
+        prompt += (
+            "- poster_style：从 editorial_bold（现代锋锐）、romantic_serif（浪漫复古）、oriental_ink（东方诗意）中选最契合的一项；\n"
+            "- accent_hex：与新图主色调协调的十六进制点缀色（如 #E5989B）。\n"
+            '仅返回以下字段的合法 JSON：' + fields + '"poster_style":"...","accent_hex":"#..."}'
         )
         boxes: dict[str, list[float]] = {}
         raw_meta: dict[str, Any] = {}
@@ -1655,30 +1981,71 @@ class WardrobeService:
                                 raw_meta[mkey] = data[mkey]
         except Exception:
             pass
+        if reuse_copy:
+            # Preserve even manually edited text. Missing/invalid design choices keep the prior style.
+            previous = dict(outfit.get("poster_meta") or {})
+            style = str(raw_meta.get("poster_style") or "").strip()
+            if style in {item["key"] for item in POSTER_STYLES}:
+                previous["poster_style"] = style
+            color = str(raw_meta.get("accent_hex") or "").strip()
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                previous["accent_hex"] = color.upper()
+            return boxes, previous
         return boxes, self.normalize_poster_meta(raw_meta, outfit)
 
-    async def _detect_portrait_detail_boxes(self, media_id: str) -> dict[str, list[float]]:
-        """Backward-compatible wrapper returning only the three normalized crop bounding boxes."""
-        boxes, _ = await self._analyze_portrait_cut_and_poster(media_id, {"name": "", "description": ""})
-        return boxes
+    def _vary_layout(self, layout: str) -> str:
+        # Reserve at planning completion, not after the slow image request. Keep
+        # explicit directional choices compatible: never mirror a planned scene.
+        if not layout:
+            return ""
+        if self._recent_layouts[-1:] == [layout]:
+            alternatives = [key for key in ("center", "wrap", "steps") if key not in self._recent_layouts]
+            layout = random.choice(alternatives)
+        self._recent_layouts = [*self._recent_layouts[-1:], layout]
+        return layout
+
+    _SURF_PLAN = "海面前景：短栈桥下海水横贯前沿、包住木桩，占可见地面三分之一，两道弧浪贴水收拢。"
+
+    def _reserve_shot(self) -> tuple[str, str]:
+        # Reserve before awaiting the planner, including concurrent batch requests.
+        poses = ("双脚分开自然站稳", "顺步向前、两脚各走一线", "侧身轻倚、双脚平行落地",
+                 "顺势转身回望、一脚点地", "坐在有支撑的边缘、双脚自然落下", "侧向迈出小步、重心转移")
+        cameras = ("正面平视", "左前方约25°平视", "右前方约25°平视",
+                   "正面轻俯约8°", "左前方约15°轻俯约6°", "右前方约15°轻俯约6°")
+        pose = random.choice([p for p in poses if all(p != old for old, _ in self._recent_shots)])
+        camera = random.choice([c for c in cameras if all(c != old for _, old in self._recent_shots)])
+        self._recent_shots = [*self._recent_shots[-3:], (pose, camera)]
+        return pose, camera
 
     async def _plan_tryon_art_direction(
         self,
         outfit: dict[str, Any],
         item_lines: list[str],
         extra_note: str = "",
-    ) -> tuple[str, str]:
-        """Plan a tailored, non-repetitive scene/pose/lighting direction for an outfit portrait."""
+        *, color_context: str = "",
+    ) -> tuple[str, str, str, str]:
+        """Plan art direction, scene tag, key color and composition in one request."""
         outfit_name = str(outfit.get("name") or "").strip()
         outfit_desc = str(outfit.get("description") or "").strip()
         scene_type = str(outfit.get("scene_type") or "").strip()
         recent_avoid = list(self._recent_tryon_scenes[-4:])
         note_clean = str(extra_note or "").strip()
 
+        if self._recent_pose_text is None:
+            self._recent_pose_text = []
+            for photo in self.storage.list_photos(mode="portrait", status="all", limit=16):
+                if photo.get("status") == "trash":
+                    continue
+                match = re.search(r"^人物姿态：(.+)$", photo.get("prompt_used") or "", re.M)
+                if match and match[1][:100] not in self._recent_pose_text:
+                    self._recent_pose_text.insert(0, match[1][:100])
+                    if len(self._recent_pose_text) == 4:
+                        break
+        pose_hint, camera = self._reserve_shot()
         # 1. Try lightweight text LLM art direction first
         avoid_line = (
             f"最近已用过的置景（本次严禁重复相同元素或构图）：{'、'.join(recent_avoid)}\n"
-            if recent_avoid
+            if recent_avoid and not note_clean
             else ""
         )
         user_pref_line = (
@@ -1686,20 +2053,28 @@ class WardrobeService:
             if note_clean
             else ""
         )
+        layout_options = "、".join(f"{key}（{name}）" for key, name in TRYON_LAYOUTS.items())
         planner_prompt = (
             "你是顶尖时装画报美术指导。请为下面这套穿搭策划一个「独一无二、绝不雷同」的全身立绘局部置景与姿态方案。\n"
             f"穿搭名称：{outfit_name}\n"
             f"穿搭说明：{outfit_desc}\n"
             f"适用场景：{scene_type}\n"
+            f"人物与色彩参考：{color_context}\n"
             f"单品清单：\n" + "\n".join(item_lines) + "\n"
             + user_pref_line
             + avoid_line
-            + "【核心要求】\n"
-            "1. 打造收藏级角色全身立绘 / 高定时装插画水准的华丽多层次局部群景！必须包含三层要素：①有建筑/空间纵深感的主体结构（如雕花石护栏与临水台阶、欧式拱窗与垂坠丝绒帘、法式露台遮阳篷与藤椅圆桌、海岸木栈道与浪花切面、拉丝金属画框与长虹玻璃屏风、东方竹影青石檐角等）；②2~3件呼应服装主题的精致细节道具；③前景氛围动态元素（斜织雨丝、水面涟漪倒影、百叶窗光斑、逆光发丝金边、微光水雾或飘落光尘）。\n"
-            "2. 严禁只画孤零零一根光秃秃的灯柱/单一道具配空地板的寒酸构图，也严禁套用千篇一律的悬浮底座+书架+撒花瓣。\n"
-            "3. 整组群景需自然收束在画面中央（不铺满画布四周，方便透明抠像），姿态与场景自然互动并完整展示全身服装与鞋袜。\n"
-            "仅输出合法 JSON，字段画面感饱满具体（中文，scene 60~100字，pose/lighting 各30~50字）：\n"
-            '{"tag":"4~8字置景核心标签","scene":"包含主体空间结构、细节点缀道具与前景氛围元素的饱满置景描述","pose":"人物全身姿态、手部互动与神情","lighting":"主光源、轮廓光与冷暖氛围"}'
+            + f"近四次姿态（仅供避重）：{'；'.join(self._recent_pose_text) or '无'}\n"
+            + f"本次动作方向：{pose_hint}；机位：{camera}。优先用户明确指定的动作和机位；仅当坐姿或倚靠缺乏支撑时改为独立站姿。"
+            "从骨盆朝向、支撑脚、手部互动改变轮廓，不只换表情或道具。默认双腿不交叉，不以歪头内八作为固定动作。\n"
+            "【核心要求】\n"
+            "1. 用户指定优先。无景、极简、发后留空或特殊构图用 layout=none、hair_backing 留空。无景只描述留白。\n"
+            "2. scene 写独立浮岛：主景顶面与两端完整，建筑用低矮封顶单元，非建筑不加屋顶。道具呼应服饰，地面外沿接一处自然近景，四边收口。仅近景海浪选 surf，其余 normal。\n"
+            "3. 按坐高或站高布景，hair_backing 写实景如何从帽顶以上覆盖两侧飞发至最低发梢，发色明暗分离，风向朝内。空拱、网和透明物后须有实景。\n"
+            "4. pose 明确重心、双脚和每只手唯一落点。默认坐姿双掌各撑同侧胯外座面、膝上留空；站姿单手互动，另一手放松。scene 不重复动作。\n"
+            "5. screen 按人物、衣饰、环境边缘、透光反射及冲突分选色，不改场景配色。选 green(#00FF00)、magenta(#FF00FF)、blue(#0044FF) 中色差最大的；均冲突才用 neutral(#EAEAEF)，注意浅色误删。仅在 screen 写底色。\n"
+            f"6. 近期布局：{self._recent_layouts or '无'}，同等适合时避重。layout：{layout_options}。左右按画面，高景在人后。\n"
+            "只输出 JSON。用户有指定时原文会另附，保留其限制，策划只补充细节，不复述原文或规则。scene 约80字，hair_backing 约30字，pose 约50字，lighting 约25字。\n"
+            '{"tag":"4~8字置景核心标签","hair_backing":"发丝后方的景物及其上下左右覆盖范围、透明物后景","scene":"空间结构、道具与前景氛围","foreground":"surf或normal","pose":"重心、双脚落点、左右手分别在做什么、表情","camera":"仅当用户指定机位时填写该机位，否则留空","lighting":"主光源、轮廓光与冷暖氛围","screen":"仅填一个候选英文值","layout":"仅填英文布局键或none"}'
         )
         try:
             raw = await self._call_text_llm(planner_prompt)
@@ -1714,15 +2089,35 @@ class WardrobeService:
                         tg = str(data.get("tag") or sc[:10]).strip()
                         if sc:
                             parts = [f"局部置景：{sc}"]
-                            if po:
+                            backing = data.get("hair_backing")
+                            if isinstance(backing, str) and backing.strip():
+                                parts.append(f"发后实体置景：{backing.strip()}")
+                            if po or not note_clean:
+                                po = po or pose_hint
                                 parts.append(f"人物姿态：{po}")
+                                self._recent_pose_text = [*self._recent_pose_text[-3:], po[:100]]
+                            if po or backing:
+                                override = str(data.get("camera") or "").strip()[:60] if note_clean else ""
+                                parts.append(f"镜头机位：{override or camera}。")
+                            if data.get("foreground") == "surf":
+                                parts.append(self._SURF_PLAN)
                             if li:
                                 parts.append(f"光影氛围：{li}")
-                            return "\n".join(parts), tg
+                            screen = data.get("screen")
+                            layout = str(data.get("layout") or "").strip().lower()
+                            if not isinstance(backing, str) or not backing.strip() or layout == "none":
+                                layout = ""
+                            elif layout not in TRYON_LAYOUTS:
+                                layout = "center"
+                            return "\n".join(parts), tg, screen if isinstance(screen, str) else "", layout
         except Exception:
             pass
 
-        # 2. Smart fallback from diverse non-floating-island scene concepts
+        # Never overlay an unrelated stock scene on a custom preset if planning failed.
+        if note_clean:
+            return f"依照用户指定场景与画面偏好构图，完整展示服装和鞋袜。未指定机位时用{camera}。", note_clean[:10], "", ""
+
+        # 2. Choose a compact scene when no user preference or planner output is available
         haystack = f"{outfit_name} {outfit_desc} {scene_type} {note_clean} " + " ".join(item_lines)
         haystack_low = haystack.lower()
         scored: list[tuple[int, dict[str, Any]]] = []
@@ -1737,12 +2132,190 @@ class WardrobeService:
         pool = [c for s, c in scored if s == max_score] if max_score > 0 else [c for _, c in scored]
         chosen_scene = random.choice(pool)
 
-        pose_choices = [p for p in TRYON_POSE_VARIATIONS if p != self._last_tryon_pose] or list(TRYON_POSE_VARIATIONS)
-        chosen_pose = random.choice(pose_choices)
-        self._last_tryon_pose = chosen_pose
+        chosen_pose = random.choice([p for p in TRYON_POSE_VARIATIONS if p not in self._recent_pose_text])
+        self._recent_pose_text = [*self._recent_pose_text[-3:], chosen_pose]
 
-        plan_text = f"局部置景：{chosen_scene['desc']}\n人物姿态：{chosen_pose}"
-        return plan_text, str(chosen_scene["key"])
+        plan_text = f"局部置景：{chosen_scene['desc']}\n人物姿态：{chosen_pose}\n镜头机位：{camera}"
+        if chosen_scene["key"] == "seaside_rail":
+            plan_text += "\n" + self._SURF_PLAN
+        return plan_text, str(chosen_scene["key"]), "", "center"
+
+    async def _process_portrait(
+        self, raw: bytes, settings: dict[str, Any], backdrop: str, tid: str, *, strict: bool = False,
+    ) -> bytes:
+        """Use the source backdrop, not the newly selected engine, for scene fusion."""
+        cutout_cfg = settings.get("portrait_cutout") or {}
+        cut_mode = str(cutout_cfg.get("mode") or "chroma").strip().lower()
+        preserve_scene = bool(cutout_cfg.get("preserve_scene", True))
+        rembg_model = "birefnet-general-lite"
+        use_native_transparent = cut_mode == "native_transparent"
+        local_ready = cut_mode == "rembg" and get_rembg_status(rembg_model, models_dir=self.models_dir)["model_ready"]
+        if strict:
+            if use_native_transparent and backdrop != "native":
+                raise ValueError("原生透明只能在生图时请求。请先在「立绘与画质」选择其他抠图方式。")
+            if cut_mode == "rembg" and not local_ready:
+                raise ValueError("请先在「立绘与画质」下载并启用本机 AI 权重。")
+            if cut_mode == "remote" and not str(cutout_cfg.get("remote_url") or "").strip():
+                raise ValueError("请先配置远程抠图地址。")
+            if backdrop == "native" and not use_native_transparent:
+                raw = await self._local_pixels(tid, "抠图", _neutralize_transparency, raw)
+                backdrop = "neutral"
+        cutout_bytes = None
+        used_ai_cutout = False
+        if use_native_transparent:
+            self._update_task(tid, progress=68, stage="检查原生透明通道")
+            cutout_bytes = await self._local_pixels(tid, "抠图", validate_native_portrait, raw)
+        elif cut_mode == "remote" and str(cutout_cfg.get("remote_url") or "").strip():
+            self._update_task(tid, progress=68, stage="调用远程 AI 抠图服务处理中")
+            try:
+                cutout_bytes = await keyout_portrait_remote_async(
+                    raw,
+                    protocol=str(cutout_cfg.get("remote_protocol") or "rembg_http"),
+                    url=str(cutout_cfg.get("remote_url") or ""),
+                    api_key=str(cutout_cfg.get("remote_api_key") or ""),
+                    model_name=str(cutout_cfg.get("remote_model") or ""),
+                    timeout_seconds=int(cutout_cfg.get("remote_timeout") or 45),
+                    proxy=str(cutout_cfg.get("remote_proxy") or ""),
+                )
+                used_ai_cutout = True
+            except MemoryError:
+                raise
+            except Exception:
+                if strict:
+                    raise
+                logging.getLogger(__name__).warning("立绘 %s 抠图失败，回退幕布抠图", cut_mode, exc_info=True)
+                cutout_bytes = None
+        elif cut_mode == "rembg" and local_ready:
+            self._update_task(tid, progress=68, stage=f"本机 AI 模型（{rembg_model}）抠图中")
+            try:
+                cutout_bytes = await self._local_pixels(tid, "抠图",
+                    keyout_portrait_with_rembg,
+                    raw,
+                    model_name=rembg_model,
+                    models_dir=self.models_dir,
+                )
+                used_ai_cutout = True
+            except MemoryError:
+                raise
+            except Exception:
+                if strict:
+                    raise
+                logging.getLogger(__name__).warning("立绘 %s 抠图失败，回退幕布抠图", cut_mode, exc_info=True)
+                cutout_bytes = None
+        # Fuse AI character protection with scenery preservation when preserve_scene is enabled
+        if used_ai_cutout and cutout_bytes is not None and preserve_scene:
+            self._update_task(tid, progress=74, stage="融合 AI 人物保护与主题置景蒙版")
+            try:
+                if backdrop == "neutral":
+                    cutout_bytes = await self._local_pixels(tid, "抠图",
+                        merge_ai_person_mask_with_neutral_backdrop, raw, cutout_bytes
+                    )
+                elif backdrop == "chroma":
+                    cutout_bytes = await self._local_pixels(tid, "抠图",
+                        merge_ai_person_mask_with_chroma, raw, cutout_bytes
+                    )
+            except MemoryError:
+                raise
+            except Exception:
+                if strict:
+                    raise
+                logging.getLogger(__name__).warning("置景融合失败，保留 AI 蒙版", exc_info=True)
+        if cutout_bytes is None:
+            self._update_task(tid, progress=68, stage="智能幕布抠图与边缘处理")
+            cutout_bytes = await self._local_pixels(tid, "抠图", keyout_portrait_background_rgba, raw)
+
+        return cutout_bytes
+
+    async def _protect_details(self, tid, matte, filtered, boxes):
+        if filtered is matte or not isinstance(boxes, dict) or not boxes:
+            return filtered
+        try:
+            return await self._timed(tid, "细节保护", self._local_pixels(
+                tid, "细节保护", restore_portrait_details, matte, filtered, boxes))
+        except (OSError, ValueError, MemoryError):
+            logging.getLogger(__name__).warning("局部细节保护失败，保留去噪成品", exc_info=True)
+            return filtered
+
+    async def _frame_portrait(self, tid, pixels, boxes):
+        try:
+            return await self._timed(tid, "透明留白", self._local_pixels(
+                tid, "透明留白", pad_portrait_canvas, pixels, boxes))
+        except (OSError, ValueError, MemoryError):
+            logging.getLogger(__name__).warning("扩边失败，保留原尺寸立绘", exc_info=True)
+            return pixels, boxes
+
+    async def _finish_portrait_pixels(self, cutout_bytes, settings, tid, *, strict=False) -> bytes:
+        denoise_cfg = settings.get("image_denoise") or {}
+        d_level = str(denoise_cfg.get("level") or "off").strip().lower()
+        if d_level in ("light", "medium", "strong") and bool(denoise_cfg.get("apply_tryon", True)):
+            if strict:
+                self._update_task(tid, progress=77, stage="L0 平滑去噪润色中")
+            try:
+                cutout_bytes = await self._denoise(tid, cutout_bytes, d_level)
+            except MemoryError:
+                raise
+            except Exception:
+                if strict:
+                    raise
+                logging.getLogger(__name__).warning("立绘去噪失败，保留未去噪结果", exc_info=True)
+
+        return cutout_bytes
+
+    async def recut_portrait(self, photo_id: str, *, allow_remote: bool = False) -> dict[str, Any]:
+        """Save a new gallery version; applying it to the outfit remains explicit."""
+        async with self._lock_for("portrait:recut"):
+            photo = self.storage.get_photo(photo_id)
+            if not photo or photo["mode"] != "portrait" or photo["status"] == "trash":
+                raise ValueError("立绘不存在或已移入回收站。")
+            source = photo["target_media_id"]
+            extra = photo.get("extra") or {}
+            backdrop = extra.get("source_backdrop")
+            if not source or backdrop not in ("native", "neutral", "chroma") or not self.media.exists(source):
+                raise ValueError("该立绘未保留生图原图，无法重新抠图。")
+            settings = self.storage.get_settings()
+            mode = str(settings["portrait_cutout"].get("mode") or "chroma").strip().lower()
+            if mode == "remote" and not allow_remote:
+                raise ValueError("使用远程抠图前请确认发送原图。")
+            tid = self._start_task("recut", "重新抠图", stage="读取立绘原图", progress=10)
+            try:
+                raw = await asyncio.to_thread(self.media.read_bytes, source)
+                started = time.monotonic()
+                matte = await self._timed(tid, "抠图", self._process_portrait(raw, settings, backdrop, tid, strict=True))
+                result = await self._finish_portrait_pixels(matte, settings, tid, strict=True)
+                boxes = extra.get("source_detail_boxes", extra.get("detail_boxes"))
+                pixels = await self._protect_details(tid, matte, result, boxes)
+                result, display_boxes = await self._frame_portrait(tid, pixels, boxes)
+                mid = self.media.save_bytes("tryon", result)
+                existing = self.storage.find_photo_by_media(photo["outfit_id"], mid)
+                if existing and existing["status"] == "active" and existing["target_media_id"] == source:
+                    self._finish_task(tid, ok=True, stage="已有相同立绘")
+                    return {"photo": existing, "reused": True}
+                self._update_task(tid, progress=92, stage="裁剪特写并保存新版立绘")
+                crops = await self._timed(tid, "裁剪", asyncio.to_thread(crop_portrait_detail_zones, pixels, boxes))
+                details = {name: self.media.save_bytes("tryon", data) for name, data in crops.items()}
+                current = self.storage.get_photo(photo_id)
+                if not current or current["status"] == "trash" or not self.media.exists(source):
+                    raise ValueError("源立绘已删除。")
+                extra = dict(extra)
+                extra.pop("cutout_warning", None)
+                version = self.storage.add_photo(
+                    session_id="studio", outfit_id=photo["outfit_id"], mode="portrait", media_id=mid,
+                    target_media_id=source, prompt_used=photo["prompt_used"], intent=photo["intent"].removeprefix("未抠图原图 · "),
+                    location_text=photo["location_text"], provider_name=photo["provider_name"],
+                    extra={**extra, "detail_media_ids": details, "recut_mode": mode,
+                           "detail_boxes": display_boxes, "source_detail_boxes": boxes,
+                           "pixel_sizes": portrait_sizes(raw, result, crops),
+                           "timings_seconds": {**self._tasks[tid]["timings_seconds"], "总计": round(time.monotonic() - started, 2)}},
+                )
+                self._finish_task(tid, ok=True, stage="新版立绘已存入影像志")
+                return {"photo": version, "reused": False}
+            except Exception as exc:
+                if not isinstance(exc, ValueError):
+                    logging.getLogger(__name__).error(
+                        "重新抠图失败，阶段：%s，异常类型：%s", self._tasks.get(tid, {}).get("stage"), type(exc).__name__,
+                    )
+                self._finish_task(tid, ok=False, stage="重新抠图失败", error=str(exc))
+                raise
 
     async def generate_tryon_for_outfit(
         self,
@@ -1756,6 +2329,12 @@ class WardrobeService:
         if outfit is None:
             raise ValueError("指定穿搭不存在。")
         tid = self._start_task("tryon", f"全身立绘 · {outfit['name']}", stage="准备人设与单品拼图板", progress=18)
+        started = time.monotonic()
+        timings = self._tasks[tid]["timings_seconds"]
+
+        def timed(name, work):
+            return self._timed(tid, name, work)
+
         try:
             profile = self.storage.get_profile(scope_key)
             collage_mid = await self.ensure_outfit_collage(outfit)
@@ -1770,19 +2349,6 @@ class WardrobeService:
                 )
             )
             settings = self.storage.get_settings()
-            configured_prompt = str(settings.get("tryon_prompt") or "").strip()
-            base_prompt = (
-                DEFAULT_TRYON_PROMPT
-                if (
-                    not configured_prompt
-                    or "抠像幕布" not in configured_prompt
-                    or "浅暖灰" in configured_prompt
-                    or "学院书架与樱花瓣" in configured_prompt
-                    or "微景浮岛" in configured_prompt
-                    or "精二" in configured_prompt
-                )
-                else configured_prompt
-            )
             # Pick a high-contrast chroma screen color considering BOTH outfit colors and character ref colors
             color_families = {
                 str((it.get("garment") or {}).get("color_family") or "").strip().lower()
@@ -1797,12 +2363,6 @@ class WardrobeService:
                         profile_colors.add(pfam)
                 except Exception:
                     pass
-            _, screen_spec = choose_optimal_chroma_screen(
-                color_families,
-                profile_colors,
-                appearance_text=str(profile.get("appearance_text") or ""),
-            )
-
             smap = slot_map_from_defs(self.storage.get_slot_defs())
             item_lines = [
                 f"- {(smap.get(it['slot']) or {}).get('label_zh', it['slot'])}：{it['garment']['name']}（{it['garment']['description']}）"
@@ -1810,94 +2370,108 @@ class WardrobeService:
             ]
 
             self._update_task(tid, progress=30, stage="策划专属立绘置景与光影")
-            art_plan, scene_tag = await self._plan_tryon_art_direction(outfit, item_lines, extra_note=extra_note)
+            risks = await asyncio.to_thread(measure_screen_risks, [ref.raw_bytes for ref in refs])
+            color_context = json.dumps({
+                "实测冲突分（0~100，达到60应避开，另需考虑置景）": risks,
+                "人物外貌": profile.get("appearance_text") or "",
+                "画面风格": profile.get("style_prompt") or "",
+                "参考图主色": sorted(profile_colors),
+                "单品主色": [it["garment"].get("dominant_hex") or it["garment"].get("color_family")
+                            for it in outfit.get("items") or []],
+            }, ensure_ascii=False)
+            art_plan, scene_tag, planned_screen, layout = await timed("策划", self._plan_tryon_art_direction(
+                outfit, item_lines, extra_note=extra_note, color_context=color_context,
+            ))
+            screen_key, screen_spec = choose_optimal_chroma_screen(
+                color_families, profile_colors, planned_screen=planned_screen, measured_risks=risks,
+            )
+            layout = self._vary_layout(layout)
             if scene_tag:
                 self._recent_tryon_scenes.append(scene_tag)
                 if len(self._recent_tryon_scenes) > 6:
                     self._recent_tryon_scenes = self._recent_tryon_scenes[-6:]
 
-            prompt_parts = [
-                self._identity_anchor(profile),
-                _art_style_medium_hint(profile),
-                self._sanitize_prompt(base_prompt),
-                "【本次专属置景与光影策划】\n" + self._sanitize_prompt(art_plan),
-                screen_spec,
-            ]
-            prompt_parts.append("本套穿搭清单：\n" + self._sanitize_prompt("\n".join(item_lines)))
-            user_entries: list[tuple[str, str]] = []
-            if profile.get("appearance_text"):
-                user_entries.append(("人物外貌特征", self._sanitize_prompt(profile["appearance_text"])))
-            if profile.get("style_prompt"):
-                user_entries.append(("画面风格基调", self._sanitize_prompt(profile["style_prompt"])))
-            if extra_note:
-                user_entries.append(("用户指定场景与画面偏好", self._sanitize_prompt(extra_note)))
-            user_block = _format_user_prompt_block(user_entries)
-            if user_block:
-                prompt_parts.append(user_block)
+            cutout_cfg = settings.get("portrait_cutout") or {}
+            cut_mode = str(cutout_cfg.get("mode") or "chroma").strip().lower()
+            rembg_model = "birefnet-general-lite"
+            use_native_transparent = cut_mode == "native_transparent"
+            ready_local_ai = (
+                cut_mode == "rembg"
+                and get_rembg_status(rembg_model, models_dir=self.models_dir).get("model_ready")
+            )
 
+            use_neutral_studio_bg = ready_local_ai or (not use_native_transparent and screen_key == "neutral")
+            if ready_local_ai:
+                check_local_cutout_memory()
+            backdrop = "native" if use_native_transparent else "neutral" if use_neutral_studio_bg else "chroma"
+            headshot = len(refs) >= 2 and refs[1].label == "角色正面头肩细节参考图"
+            surf = self._SURF_PLAN in art_plan
+            if layout:
+                guide_screen = "" if use_native_transparent else ("neutral" if use_neutral_studio_bg else screen_key)
+                guide = render_tryon_layout(layout, guide_screen, surf=surf)
+                refs.append(ImageReference(label="空间占位示意，仅参考构图", raw_bytes=guide))
+            prompt = _compose_tryon_prompt(
+                profile=profile, settings=settings, art_plan=art_plan, item_lines=item_lines, extra_note=extra_note,
+                layout=layout, headshot=headshot, surf=surf, backdrop=backdrop, screen_spec=screen_spec,
+            )
             self._update_task(tid, progress=48, stage="生图模型绘制主题画报立绘中")
-            res = await self._generate_image_with_failover(
+            # Respect user's explicit default_quality; otherwise request high quality for full-body lookbook portraits
+            photo_cfg_default_q = str(((settings.get("providers") or {}).get("photo") or {}).get("default_quality") or "").strip()
+            tryon_quality = photo_cfg_default_q or "high"
+            res = await self._generate_for_task(tid,
                 "photo",
                 ImageGenRequest(
-                    prompt="\n\n".join(s for s in prompt_parts if s),
+                    prompt=prompt,
                     negative_prompt=(
                         str(profile.get("negative_prompt") or "")
-                        + "，背景渐变，环境反光染色，多格拼图，分屏，画中画，虚线边框，英文标题文字，英文水印，分割黑线，场景贴边裁切"
+                        + "，第三只手，重复手掌，多余袖口，多余或重复肢体，断腕，悬空手掌，多指，粘连指，反折指，手指穿模，背景渐变，环境反光染色，灰白棋盘格，多格拼图，分屏，画中画，虚线边框，英文标题文字，英文水印，分割黑线，场景贴边裁切"
                     ),
                     aspect_ratio="4:3",
+                    quality=tryon_quality,
+                    transparent_bg=use_native_transparent,
                     references=refs,
                 ),
             )
             if not res.ok:
                 raise RuntimeError(res.error or "试穿照生成失败。")
-            cutout_cfg = settings.get("portrait_cutout") or {}
-            cut_mode = str(cutout_cfg.get("mode") or "chroma").strip().lower()
-            preserve_scene = bool(cutout_cfg.get("preserve_scene", True))
-            rembg_model = str(cutout_cfg.get("rembg_model") or "isnet-anime").strip() or "isnet-anime"
-            cutout_bytes = None
-            used_ai_cutout = False
-            if cut_mode == "remote" and str(cutout_cfg.get("remote_url") or "").strip():
-                self._update_task(tid, progress=68, stage="调用远程 AI 抠图服务处理中")
-                try:
-                    cutout_bytes = await keyout_portrait_remote_async(
-                        res.image_bytes,
-                        protocol=str(cutout_cfg.get("remote_protocol") or "rembg_http"),
-                        url=str(cutout_cfg.get("remote_url") or ""),
-                        api_key=str(cutout_cfg.get("remote_api_key") or ""),
-                        model_name=str(cutout_cfg.get("remote_model") or ""),
-                        timeout_seconds=int(cutout_cfg.get("remote_timeout") or 45),
-                        proxy=str(cutout_cfg.get("remote_proxy") or ""),
-                    )
-                    used_ai_cutout = True
-                except Exception:
-                    cutout_bytes = None
-            elif cut_mode == "rembg" and get_rembg_status(rembg_model, models_dir=self.models_dir).get("installed"):
-                self._update_task(tid, progress=68, stage=f"本机 AI 模型（{rembg_model}）抠图中")
-                try:
-                    cutout_bytes = await asyncio.to_thread(
-                        keyout_portrait_with_rembg,
-                        res.image_bytes,
-                        model_name=rembg_model,
-                        models_dir=self.models_dir,
-                    )
-                    used_ai_cutout = True
-                except Exception:
-                    cutout_bytes = None
-            if used_ai_cutout and cutout_bytes is not None and preserve_scene:
-                self._update_task(tid, progress=74, stage="融合 AI 人物保护与主题置景蒙版")
-                try:
-                    cutout_bytes = await asyncio.to_thread(
-                        merge_ai_person_mask_with_chroma, res.image_bytes, cutout_bytes
-                    )
-                except Exception:
-                    pass
-            if cutout_bytes is None:
-                self._update_task(tid, progress=68, stage="自适应幕布抠图与边缘处理")
-                cutout_bytes = await asyncio.to_thread(keyout_portrait_background_rgba, res.image_bytes)
+            try:
+                matte = await timed("抠图", self._process_portrait(res.image_bytes, settings, backdrop, tid))
+            except MissingPortraitScreen as exc:
+                # Preserve the paid generation, but never replace the active transparent lookbook.
+                source_mid = self.media.save_bytes("tryon", res.image_bytes)
+                self.storage.add_photo(
+                    session_id="studio", outfit_id=outfit_id, mode="portrait",
+                    media_id=source_mid, target_media_id=source_mid,
+                    prompt_used=prompt, intent="未抠图原图 · " + str(scene_tag or outfit["name"]),
+                    location_text="立绘影棚", provider_name=res.provider_label,
+                    extra={"source_backdrop": backdrop, "requested_screen": screen_key,
+                           "pixel_sizes": portrait_sizes(res.image_bytes), "image_request": getattr(res, "request_info", {}),
+                           "cutout_warning": str(exc), "scene_tag": scene_tag, "layout": layout},
+                )
+                raise ValueError(f"{exc}原图已保存到影像志，当前套装立绘未更换。") from exc
+            current = self.storage.get_outfit(outfit_id) or outfit
+            previous = current.get("poster_meta") or {}
+            reuse = all(str(previous.get(key) or "").strip() for key in ("theme_zh", "theme_en"))
+            denoise = settings.get("image_denoise") or {}
+            smoothing = denoise.get("level") in ("light", "medium", "strong") and denoise.get("apply_tryon", True)
+            self._update_task(tid, progress=77, stage=("并行去噪与识别特写、风格和配色" if smoothing else "识别特写、风格和配色"))
+            # L0 preserves geometry and alpha. Analyze the clean matte while processing full-size pixels.
+            analysis = asyncio.create_task(timed("视觉", self._analyze_portrait_cut_and_poster(matte, current, reuse_copy=reuse)))
+            try:
+                cutout_bytes = await self._finish_portrait_pixels(matte, settings, tid)
+                if not analysis.done():
+                    self._update_task(tid, progress=84, stage="等待视觉模型返回特写与画报设计")
+                boxes, poster_meta = await analysis
+            finally:
+                if not analysis.done():
+                    analysis.cancel()
+                await asyncio.gather(analysis, return_exceptions=True)
+            pixels = await self._protect_details(tid, matte, cutout_bytes, boxes)
+            cutout_bytes, display_boxes = await self._frame_portrait(tid, pixels, boxes)
+            self._update_task(tid, progress=92, stage="裁剪全分辨率特写并保存立绘")
+            source_mid = self.media.save_bytes("tryon", res.image_bytes)
             full_mid = self.media.save_bytes("tryon", cutout_bytes)
-            self._update_task(tid, progress=82, stage="识别局部视窗与提炼画报主题文案")
-            boxes, poster_meta = await self._analyze_portrait_cut_and_poster(full_mid, outfit)
-            slices = await asyncio.to_thread(crop_portrait_detail_zones, cutout_bytes, boxes)
+            slices = await timed("裁剪", asyncio.to_thread(crop_portrait_detail_zones, pixels, boxes))
             detail_mids: dict[str, str] = {}
             for zone in ("face", "attire", "lower"):
                 z_bytes = slices.get(zone)
@@ -1935,7 +2509,8 @@ class WardrobeService:
                 outfit_id=outfit_id,
                 mode="portrait",
                 media_id=full_mid,
-                prompt_used="\n\n".join(s for s in prompt_parts if s),
+                target_media_id=source_mid,
+                prompt_used=prompt,
                 intent=portrait_intent,
                 location_text="立绘影棚",
                 provider_name=res.provider_label or self._provider_for("photo").config.model,
@@ -1943,6 +2518,13 @@ class WardrobeService:
                     "detail_media_ids": detail_mids,
                     "poster_meta": poster_meta,
                     "scene_tag": scene_tag,
+                    "layout": layout,
+                    "source_backdrop": backdrop,
+                    "requested_screen": screen_key if backdrop == "chroma" else backdrop,
+                    "timings_seconds": {**timings, "总计": round(time.monotonic() - started, 2)},
+                    "detail_boxes": display_boxes, "source_detail_boxes": boxes,
+                    "pixel_sizes": portrait_sizes(res.image_bytes, cutout_bytes, slices),
+                    "image_request": getattr(res, "request_info", {}),
                 },
             )
             self._finish_task(
@@ -1955,6 +2537,8 @@ class WardrobeService:
         except Exception as exc:
             self._finish_task(tid, ok=False, stage="立绘生成失败", error=str(exc))
             raise
+        finally:
+            logging.getLogger(__name__).info("立绘耗时 %s 总计 %.2fs（去噪/视觉并行）%s", tid, time.monotonic() - started, timings)
 
     async def infer_outfit_metadata(
         self,
@@ -2336,7 +2920,7 @@ class WardrobeService:
                 refs: list[ImageReference] = []
                 strategy_used = "none"
                 if include_self:
-                    prof_refs = self._collect_profile_references(profile)
+                    prof_refs = self._collect_profile_references(profile, use_headshot=mode != "leg_photo")
                     if mode == "leg_photo":
                         # Always attach profile refs so lower-body details (e.g. leg tattoos/markings) are preserved
                         for pr in prof_refs:
@@ -2415,17 +2999,22 @@ class WardrobeService:
                     or provider.config.default_aspect
                     or "3:4"
                 )
+                resolution = str(preset.get("resolution") or "").strip().upper()
                 quality = str(preset.get("quality") or "").strip()
+                if not resolution and quality.upper() in ("1K", "2K", "4K"):
+                    resolution = quality.upper()
+                    quality = ""
                 neg_prompt = str(profile.get("negative_prompt") or "").strip()
                 if mode == "leg_photo":
                     extra_neg = "人脸，脸部，头部，眼睛，头发，自拍，上半身特写，镜子，镜面反射，对镜自拍，第三人称远景，他人手臂"
                     neg_prompt = f"{neg_prompt}，{extra_neg}" if neg_prompt else extra_neg
-                res = await self._generate_image_with_failover(
+                res = await self._generate_for_task(tid,
                     "photo",
                     ImageGenRequest(
                         prompt="\n\n".join(s for s in prompt_sections if s),
                         negative_prompt=neg_prompt,
                         aspect_ratio=aspect,
+                        resolution=resolution,
                         quality=quality,
                         references=refs,
                     ),
@@ -2433,7 +3022,16 @@ class WardrobeService:
                 if not res.ok:
                     raise RuntimeError(res.error or "照片生成失败。")
 
-                photo_mid = self.media.save_bytes("photos", res.image_bytes)
+                photo_bytes = res.image_bytes
+                denoise_cfg = self.storage.get_settings().get("image_denoise") or {}
+                d_level = str(denoise_cfg.get("level") or "off").strip().lower()
+                if d_level in ("light", "medium", "strong") and bool(denoise_cfg.get("apply_photos", False)):
+                    self._update_task(tid, progress=84, stage="L0 平滑去噪润色中")
+                    try:
+                        photo_bytes = await self._denoise(tid, photo_bytes, d_level)
+                    except Exception:
+                        pass
+                photo_mid = self.media.save_bytes("photos", photo_bytes)
                 record = self.storage.add_photo(
                     session_id=session_id,
                     outfit_id=active_outfit["id"] if active_outfit else "",

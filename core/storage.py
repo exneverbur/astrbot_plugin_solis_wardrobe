@@ -50,9 +50,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tryon_prompt": DEFAULT_TRYON_PROMPT,
     "tryon_scene_presets": [],
     "portrait_cutout": {
-        "mode": "chroma",  # chroma | rembg | remote
+        "mode": "chroma",  # chroma | native_transparent | rembg | remote
         "preserve_scene": True,
-        "rembg_model": "isnet-anime",
+        "rembg_model": "birefnet-general-lite",
         "rembg_proxy": "",
         "remote_protocol": "rembg_http",  # rembg_http | removebg | custom_json
         "remote_url": "",
@@ -60,6 +60,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "remote_model": "",
         "remote_timeout": 45,
         "remote_proxy": "",
+    },
+    "image_denoise": {
+        "level": "off",  # off | light | medium | strong
+        "apply_tryon": True,
+        "apply_photos": False,
     },
     "standalone_reply": {
         "enabled": True,
@@ -99,6 +104,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "proxy": "",
             "extra_headers": {},
             "default_aspect": "3:4",
+            "default_resolution": "",
             "default_quality": "",
         },
         "photo_pool": [],
@@ -160,6 +166,11 @@ def _normalize_photo_entry(raw: dict[str, Any] | None, idx: int) -> dict[str, An
         timeout = max(10, int(src.get("timeout_seconds") or 120))
     except (TypeError, ValueError):
         timeout = 120
+    raw_res = str(src.get("default_resolution") or "").strip().upper()
+    raw_q = str(src.get("default_quality") or "").strip()
+    if not raw_res and raw_q.upper() in ("1K", "2K", "4K"):
+        raw_res = raw_q.upper()
+        raw_q = ""
     return {
         "id": pid,
         "name": name,
@@ -172,7 +183,8 @@ def _normalize_photo_entry(raw: dict[str, Any] | None, idx: int) -> dict[str, An
         "proxy": str(src.get("proxy") or "").strip(),
         "extra_headers": dict(src.get("extra_headers") or {}),
         "default_aspect": str(src.get("default_aspect") or "3:4").strip() or "3:4",
-        "default_quality": str(src.get("default_quality") or "").strip(),
+        "default_resolution": raw_res if raw_res in ("1K", "2K", "4K") else "",
+        "default_quality": raw_q,
     }
 
 
@@ -330,6 +342,8 @@ class WardrobeStorage:
         )
         # Idempotent migration for existing databases
         profile_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(profiles)").fetchall()}
+        if "headshots_json" not in profile_cols:
+            self._conn.execute("ALTER TABLE profiles ADD COLUMN headshots_json TEXT NOT NULL DEFAULT '{}'")
         if "art_style" not in profile_cols:
             self._conn.execute("ALTER TABLE profiles ADD COLUMN art_style TEXT NOT NULL DEFAULT 'anime'")
         if "gender" not in profile_cols:
@@ -395,6 +409,7 @@ class WardrobeStorage:
         if not isinstance(saved, dict):
             saved = {}
         out = _deep_merge(DEFAULT_SETTINGS, saved)
+        out["portrait_cutout"] = {**(out.get("portrait_cutout") or {}), "rembg_model": "birefnet-general-lite"}
         out["photo_presets"] = normalize_photo_presets(out.get("photo_presets"))
         provs = dict(out.get("providers") or {})
         pool, primary_photo = normalize_photo_pool(provs)
@@ -508,6 +523,7 @@ class WardrobeStorage:
             "style_prompt": row["style_prompt"],
             "negative_prompt": row["negative_prompt"],
             "ref_media_ids": refs,
+            "headshots": _json_loads(row["headshots_json"], {}),
             "primary_ref_media_id": primary,
             "updated_at": float(row["updated_at"]),
         }
@@ -563,6 +579,7 @@ class WardrobeStorage:
             "style_prompt": PROFILE_ART_STYLE_DEFAULTS["anime"]["style_prompt"],
             "negative_prompt": PROFILE_ART_STYLE_DEFAULTS["anime"]["negative_prompt"],
             "ref_media_ids": [],
+            "headshots": {},
             "primary_ref_media_id": "",
             "updated_at": 0.0,
         }
@@ -577,7 +594,7 @@ class WardrobeStorage:
             out.append(self.get_profile("default"))
         return out
 
-    def save_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def save_profile(self, payload: dict[str, Any], *, pair: tuple[str, str] | None = None) -> dict[str, Any]:
         scope = str(payload.get("scope_key") or "default").strip() or "default"
         now = time.time()
         refs: list[str] = []
@@ -600,16 +617,21 @@ class WardrobeStorage:
             gender = "female"
         with self._lock:
             existing = self._conn.execute(
-                "SELECT id FROM profiles WHERE scope_key = ?", (scope,)
+                "SELECT id, headshots_json FROM profiles WHERE scope_key = ?", (scope,)
             ).fetchone()
+            # Preserve pairs across ordinary edits; discard only removed sheets.
+            pairs = _json_loads(existing["headshots_json"], {}) if existing else {}
+            if pair and pair[0] in refs and pair[1] and pair[0] != pair[1]:
+                pairs[pair[0]] = pair[1]
+            pairs = {mid: pairs[mid] for mid in refs if mid in pairs}
             pid = existing["id"] if existing else f"prof_{uuid.uuid4().hex[:10]}"
             self._conn.execute(
                 """
                 INSERT INTO profiles(
                     id, scope_key, name, art_style, gender, appearance_text, style_prompt,
-                    negative_prompt, ref_media_ids_json, primary_ref_media_id, updated_at
+                    negative_prompt, ref_media_ids_json, primary_ref_media_id, headshots_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(scope_key) DO UPDATE SET
                     name = excluded.name,
                     art_style = excluded.art_style,
@@ -619,6 +641,7 @@ class WardrobeStorage:
                     negative_prompt = excluded.negative_prompt,
                     ref_media_ids_json = excluded.ref_media_ids_json,
                     primary_ref_media_id = excluded.primary_ref_media_id,
+                    headshots_json = excluded.headshots_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -632,6 +655,7 @@ class WardrobeStorage:
                     str(payload.get("negative_prompt") or "").strip(),
                     _json_dumps(refs),
                     primary,
+                    _json_dumps(pairs),
                     now,
                 ),
             )
@@ -951,7 +975,13 @@ class WardrobeStorage:
         }
 
     def list_outfits(self, *, scene_type: str = "", in_daily_pool: bool | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM outfits WHERE 1=1"
+        # The active portrait may be archived or outside the recent gallery page.
+        sql = """SELECT o.*, (
+            SELECT p.extra_json FROM photos p
+            WHERE o.tryon_media_id != '' AND p.outfit_id=o.id AND p.media_id=o.tryon_media_id
+                AND p.mode='portrait' AND p.status!='trash'
+            ORDER BY p.created_at DESC LIMIT 1
+        ) AS portrait_extra FROM outfits o WHERE 1=1"""
         params: list[Any] = []
         if scene_type:
             sql += " AND scene_type = ?"
@@ -962,7 +992,14 @@ class WardrobeStorage:
         sql += " ORDER BY favorite DESC, updated_at DESC"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._hydrate_outfit(r) for r in rows]
+            outfits = []
+            for row in rows:
+                outfit = self._hydrate_outfit(row)
+                extra = _json_loads(row["portrait_extra"], {})
+                if isinstance(extra, dict) and isinstance(extra.get("detail_boxes"), dict):
+                    outfit["detail_boxes"] = extra["detail_boxes"]
+                outfits.append(outfit)
+            return outfits
 
     def get_outfit(self, outfit_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1276,6 +1313,9 @@ class WardrobeStorage:
         if str(photo.get("outfit_id") or "") != oid:
             raise ValueError("该立绘不属于当前套装。")
 
+        if (photo.get("extra") or {}).get("cutout_warning"):
+            raise ValueError("此图是未抠图的原图，不能直接设为透明立绘。")
+
         # Backfill existing legacy portrait if it wasn't archived in photos yet
         cur_mid = str(outfit.get("tryon_media_id") or "").strip()
         if cur_mid and cur_mid != str(photo.get("media_id") or "") and not self.find_photo_by_media(oid, cur_mid, mode="portrait"):
@@ -1530,7 +1570,8 @@ class WardrobeStorage:
         """Collect all media IDs referenced across profiles, garments, outfits, and photos."""
         refs: set[str] = set()
         with self._lock:
-            for row in self._conn.execute("SELECT ref_media_ids_json, primary_ref_media_id FROM profiles"):
+            for row in self._conn.execute("SELECT ref_media_ids_json, primary_ref_media_id, headshots_json FROM profiles"):
+                refs.update(_json_loads(row[2], {}).values())
                 for mid in _json_loads(row[0], []):
                     if mid:
                         refs.add(str(mid))
