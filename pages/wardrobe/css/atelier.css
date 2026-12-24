@@ -1318,15 +1318,8 @@ textarea {
 .tour-overlay {
   position: fixed;
   inset: 0;
-  z-index: 105;
+  z-index: 115;
   pointer-events: none;
-}
-
-.tour-click-shield {
-  position: fixed;
-  inset: 0;
-  pointer-events: auto;
-  background: transparent;
 }
 
 .tour-spotlight {
@@ -1334,10 +1327,153 @@ textarea {
   border-radius: var(--radius-md);
   border: 2px solid var(--accent-bronze);
   box-shadow:
-    0 0 0 9999px rgba(20, 18, 16, 0.56),
-    0 0 0 6px rgba(154, 123, 86, 0.22);
+    0 0 0 9999px rgba(20, 18, 16, 0.48),
+    0 0 0 6px rgba(154, 123, 86, 0.28);
   pointer-events: none;
-  transition: all 0.4s var(--ease-atelier);
+  transition: all 0.34s var(--ease-atelier);
+  animation: tourPulseRing 2.2s ease-in-out infinite;
+}
+
+@keyframes tourPulseRing {
+  0%, 100% {
+    box-shadow:
+      0 0 0 9999px rgba(20, 18, 16, 0.48),
+      0 0 0 4px rgba(154, 123, 86, 0.28);
+  }
+  50% {
+    box-shadow:
+      0 0 0 9999px rgba(20, 18, 16, 0.48),
+      0 0 0 9px rgba(154, 123, 86, 0.42);
+  }
+}
+
+.tour-hl {
+  display: inline;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: rgba(154, 123, 86, 0.16);
+  color: var(--accent-terracotta);
+  font-weight: 600;
+}
+
+.tour-action-hint {
+  margin: -4px 0 12px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(154, 123, 86, 0.10);
+  border: 1px dashed rgba(154, 123, 86, 0.45);
+  color: var(--accent-terracotta);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.guide-hero-card {
+  position: relative;
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  border: 1.5px solid var(--accent-bronze);
+  background: linear-gradient(135deg, rgba(154, 123, 86, 0.12), rgba(255, 252, 247, 0.92));
+  margin-bottom: 16px;
+  cursor: pointer;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.guide-hero-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 10px 24px rgba(154, 123, 86, 0.16);
+}
+
+.guide-rec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-bronze);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.guide-check-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.guide-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(28, 25, 23, 0.05);
+  color: var(--ink-secondary);
+}
+
+.guide-check-pill.is-done {
+  background: rgba(45, 134, 89, 0.12);
+  color: #216e47;
+}
+
+.guide-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+  margin: 12px 0 8px;
+  text-transform: uppercase;
+}
+
+.guide-list-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 680px) {
+  .guide-list-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.guide-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hairline);
+  background: var(--bg-canvas);
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+
+.guide-item-card:hover {
+  border-color: var(--accent-bronze);
+  background: var(--bg-paper);
+  transform: translateY(-1px);
+}
+
+.guide-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.guide-item-desc {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
 }
 
 .tour-popover {

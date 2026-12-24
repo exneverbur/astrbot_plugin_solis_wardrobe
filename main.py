@@ -126,6 +126,7 @@ class SolisWardrobePlugin(Star):
         self._web_controller: Any = None
         self._daily_task: asyncio.Task[None] | None = None
         self._last_auto_daily_date = ""
+        self._dynamic_custom_tool_names: set[str] = set()
 
         if bool(self.config.get("web_enabled", True)):
             try:
@@ -135,15 +136,112 @@ class SolisWardrobePlugin(Star):
 
     async def initialize(self) -> None:
         self.solis_bridge.start_watcher()
+        self.sync_custom_llm_tools()
         self._daily_task = asyncio.create_task(self._standalone_daily_loop())
         self.logger.info(f"[{PLUGIN_NAME}] 换装与影像工坊初始化完成。")
 
     async def terminate(self) -> None:
+        self._remove_custom_llm_tools()
         if self._daily_task is not None and not self._daily_task.done():
             self._daily_task.cancel()
         self._daily_task = None
         self.solis_bridge.stop()
         self.storage.close()
+
+    def _remove_custom_llm_tools(self) -> None:
+        pm = getattr(self.context, "provider_manager", None)
+        llm_tools = getattr(pm, "llm_tools", None) if pm is not None else None
+        remove_fn = getattr(llm_tools, "remove_func", None) if llm_tools is not None else None
+        if not callable(remove_fn):
+            self._dynamic_custom_tool_names.clear()
+            return
+        for name in list(self._dynamic_custom_tool_names):
+            try:
+                remove_fn(name)
+            except Exception:
+                pass
+        self._dynamic_custom_tool_names.clear()
+
+    def sync_custom_llm_tools(self) -> None:
+        """Dynamically register/update/remove AstrBot LLM tools for user-defined custom photo presets."""
+        add_tools = getattr(self.context, "add_llm_tools", None)
+        if not callable(add_tools):
+            return
+        try:
+            from astrbot.core.agent.tool import FunctionTool
+        except Exception:
+            return
+        presets = self.service.get_photo_presets()
+        desired: dict[str, dict[str, Any]] = {}
+        for mode_key, cfg in presets.items():
+            if not isinstance(cfg, dict):
+                continue
+            if cfg.get("builtin", False) or mode_key in PHOTO_MODES:
+                continue
+            if not cfg.get("enabled", True):
+                continue
+            tool_name = f"wardrobe_custom_{mode_key}"
+            desired[tool_name] = {"mode_key": mode_key, "cfg": cfg}
+
+        pm = getattr(self.context, "provider_manager", None)
+        llm_tools = getattr(pm, "llm_tools", None) if pm is not None else None
+        remove_fn = getattr(llm_tools, "remove_func", None) if llm_tools is not None else None
+        if callable(remove_fn):
+            for stale_name in list(self._dynamic_custom_tool_names - set(desired.keys())):
+                try:
+                    remove_fn(stale_name)
+                except Exception:
+                    pass
+                self._dynamic_custom_tool_names.discard(stale_name)
+
+        new_tools: list[Any] = []
+        plugin_ref = self
+        mod_path = self.__class__.__module__
+        for tool_name, info in desired.items():
+            mode_key = info["mode_key"]
+            cfg = info["cfg"]
+            label = str(cfg.get("label") or mode_key).strip()
+            action_desc = str(cfg.get("action_description") or "").strip()
+            desc = (
+                f"拍摄并发送「{label}」主题照片（保持角色人设参考图与今日穿搭）。"
+                + (f"适用时机：{action_desc}" if action_desc else "")
+            )
+
+            async def _make_handler(
+                event: AstrMessageEvent,
+                scene_description: str = "",
+                _mode: str = mode_key,
+            ) -> str:
+                return await plugin_ref._tool_shoot_and_send(
+                    event, mode=_mode, scene_description=scene_description
+                )
+
+            _make_handler.__name__ = tool_name
+            _make_handler.__module__ = mod_path
+            tool_obj = FunctionTool(
+                name=tool_name,
+                description=desc,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "scene_description": {
+                            "type": "string",
+                            "description": "画面场景、动作姿态、神情与光线氛围说明。",
+                        }
+                    },
+                    "required": [],
+                },
+                handler=_make_handler,
+                handler_module_path=mod_path,
+            )
+            new_tools.append(tool_obj)
+
+        if new_tools:
+            try:
+                add_tools(*new_tools)
+                self._dynamic_custom_tool_names = set(desired.keys())
+            except Exception as exc:
+                self.logger.warning(f"[{PLUGIN_NAME}] 动态注册自定义摄影 LLM 工具失败：{exc}")
 
     def _enabled(self) -> bool:
         return bool(self.config.get("enabled", True))

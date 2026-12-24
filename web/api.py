@@ -1264,6 +1264,8 @@ class WardrobeWebController:
         cap = int(((saved.get("runtime") or {}).get("max_photos")) or 500)
         self.plugin.service.storage.enforce_photo_cap(cap)
         self.plugin.solis_bridge.refresh_actions()
+        if hasattr(self.plugin, "sync_custom_llm_tools"):
+            self.plugin.sync_custom_llm_tools()
         return json_response(
             {
                 "ok": True,
