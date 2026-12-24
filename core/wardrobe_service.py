@@ -2908,13 +2908,9 @@ class WardrobeService:
                     except Exception:
                         pass
 
-                # Determine whether persona & outfit appear in frame
-                if mode == "take_photo" and include_self is None and not target_image_bytes:
-                    # If scene description does not mention self ("我"/"自"/"合影"), allow pure scenery shot
-                    text_check = str(intent or "")
-                    has_self_cue = any(k in text_check for k in ("我", "自己", "合影", "同框", "穿着", "入镜"))
-                    include_self = has_self_cue or (active_outfit is not None and not text_check)
-                elif include_self is None:
+                # Never guess via fragile keyword matching: default to attaching persona & outfit refs
+                # unless the caller explicitly sets include_self=False (e.g. pure scenery shot).
+                if include_self is None:
                     include_self = True
 
                 refs: list[ImageReference] = []
@@ -2951,8 +2947,13 @@ class WardrobeService:
                 prompt_sections: list[str] = []
                 if include_self:
                     prompt_sections.append(self._identity_anchor(profile))
-                    prompt_sections.append(_art_style_medium_hint(profile))
+                prompt_sections.append(_art_style_medium_hint(profile))
                 prompt_sections.append(self._sanitize_prompt(preset.get("system_prompt") or ""))
+                if mode == "take_photo" and include_self:
+                    prompt_sections.append(
+                        "【入镜与空镜规则】若本次拍摄内容包含人物，须严格还原参考图中的人物外貌与全套穿搭；"
+                        "若本次拍摄内容仅描述纯风景或静物、未安排人物出场，请专注拍摄风景/静物，勿强行把人物塞入画面。"
+                    )
                 if include_self and active_outfit is not None:
                     piece_details = [
                         f"{(it.get('garment') or {}).get('name', '')}（{(it.get('garment') or {}).get('description', '')}）"

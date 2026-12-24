@@ -197,6 +197,7 @@ class SolisBridge:
         self._attached = False
         self._bus_ref: Any = None
         self._watch_task: asyncio.Task[None] | None = None
+        self._inflight_tasks: dict[str, dict[str, dict[str, Any]]] = {}
 
         service.solis_sync_callback = self.sync_outfit_to_solis
         service.solis_context_callback = self.read_solis_context
@@ -261,6 +262,12 @@ class SolisBridge:
                     ]
                     if gifts:
                         lines.append(f"【服饰纪念】当前穿着含他人赠送单品：{'、'.join(gifts)}。")
+                inflight_text = bridge._inflight_summary(scope)
+                if inflight_text:
+                    lines.append(
+                        f"【后台进行中】你刚刚触发的「{inflight_text}」仍在处理发送中（尚未发出），"
+                        "请自然接话回应对方，切勿再次重复触发拍照或换衣动作。"
+                    )
                 lines.append("【来图试穿】对方发来服装图片想看你穿时，即使衣橱里还没有这套衣服，也可直接调用「试穿来图穿搭」试穿。")
                 return "\n".join(lines)
 
@@ -427,14 +434,23 @@ class SolisBridge:
                     )
                     ctx.note_self(f"刚刚已经换上了「{matched['name']}」：{matched['description']}")
                     return ""
-                bridge._schedule_background(
-                    service.generate_daily_outfit(
-                        scope_key=scope,
-                        session_id=scope,
-                        intent=intent,
-                        location_text=place,
-                    )
-                )
+                if bridge._has_inflight_kind(scope, "wear"):
+                    ctx.note_self("刚刚已经在挑选并更换新穿搭了，正在进行中，不再重复触发。")
+                    return ""
+                bridge._begin_inflight(scope, "wear_daily", "挑选并更换穿搭", "wear")
+
+                async def _bg_wear() -> None:
+                    try:
+                        await service.generate_daily_outfit(
+                            scope_key=scope,
+                            session_id=scope,
+                            intent=intent,
+                            location_text=place,
+                        )
+                    finally:
+                        bridge._end_inflight(scope, "wear_daily")
+
+                bridge._schedule_background(_bg_wear())
                 ctx.note_self("正在按当前地点与天气挑选并换上合适的新穿搭。")
                 return ""
 
@@ -504,8 +520,12 @@ class SolisBridge:
             def do_wardrobe_try_image(self, ctx) -> str:
                 intent = _extract_action_intent(ctx.params)
                 scope = str(getattr(ctx, "session_id", "") or "default")
+                if bridge._has_inflight_kind(scope, "try_image") or bridge._has_inflight_kind(scope, "photo"):
+                    ctx.note_self("刚刚已经去试穿拍照了，正在处理发送中，这次不再重复触发。")
+                    return ""
                 place = ctx.sdk.place_text(ctx.state) if ctx.sdk else ""
                 image_path = self._resolve_user_image(ctx, scope)
+                bridge._begin_inflight(scope, "try_image", "试穿来图穿搭并拍照", "try_image")
                 bridge._schedule_background(
                     bridge._run_background_try_image(
                         image_path=image_path,
@@ -525,8 +545,23 @@ class SolisBridge:
             def _dispatch_photo_action(self, ctx, mode: str, fallback_intent: str) -> str:
                 intent = _extract_action_intent(ctx.params)
                 scope = str(getattr(ctx, "session_id", "") or "default")
+                preset_label = str(((service.get_photo_presets() or {}).get(mode) or {}).get("label") or mode)
+                if bridge._has_inflight_kind(scope, "photo") or bridge._has_inflight_kind(scope, "try_image"):
+                    ctx.note_self(f"刚刚那张「{preset_label}」还在后台生成发送中，这次不再重复拍。")
+                    return ""
                 place = ctx.sdk.place_text(ctx.state) if ctx.sdk else ""
                 target_image_source = self._resolve_user_image(ctx, scope) if mode == "photo_with_target" else ""
+                include_self: bool | None = None
+                params = ctx.params if isinstance(ctx.params, dict) else {}
+                if "include_self" in params and params["include_self"] is not None:
+                    raw_inc = params["include_self"]
+                    if isinstance(raw_inc, bool):
+                        include_self = raw_inc
+                    elif str(raw_inc).strip().lower() in ("false", "0", "no", "off", "否"):
+                        include_self = False
+                    elif str(raw_inc).strip().lower() in ("true", "1", "yes", "on", "是"):
+                        include_self = True
+                bridge._begin_inflight(scope, f"photo:{mode}", preset_label, "photo")
                 bridge._schedule_background(
                     bridge._run_background_photo(
                         mode=mode,
@@ -535,6 +570,7 @@ class SolisBridge:
                         session_id=scope,
                         location_text=place,
                         target_image_source=target_image_source,
+                        include_self=include_self,
                         sdk=ctx.sdk,
                     )
                 )
@@ -561,7 +597,7 @@ class SolisBridge:
             @action(
                 id="wardrobe_take_photo",
                 name="拍照",
-                description="随手拍一张眼前的风景、物品，或者把自己和当前环境一起拍进去发给对方。在参数 intent 里写清拍什么、在哪儿、光线与氛围；如果想让自己入镜，注明你在做什么。出图需要一点时间，聊天里先自然提一句正在拍，别念参数。",
+                description="随手拍一张眼前的风景、物品，或者把自己和当前环境一起拍进去发给对方。在参数 intent 里写清拍什么、在哪儿、光线与氛围；如果只拍纯风景或物品、不让自己入镜，可在参数里传 include_self=false，想让自己入镜时留空或传 true。出图需要一点时间，聊天里先自然提一句正在拍，别念参数。",
                 cost_minutes=2,
             )
             def do_wardrobe_take_photo(self, ctx) -> str:
@@ -1012,6 +1048,56 @@ class SolisBridge:
         except Exception:
             pass
 
+    def _prune_inflight(self, scope: str) -> dict[str, dict[str, Any]]:
+        key = str(scope or "default").strip() or "default"
+        bucket = self._inflight_tasks.get(key)
+        if not bucket:
+            return {}
+        now = time.time()
+        stale = [k for k, v in bucket.items() if now - float(v.get("started_at") or now) > 300.0]
+        for k in stale:
+            bucket.pop(k, None)
+        if not bucket:
+            self._inflight_tasks.pop(key, None)
+            return {}
+        return bucket
+
+    def _begin_inflight(self, scope: str, task_key: str, label: str, kind: str) -> None:
+        key = str(scope or "default").strip() or "default"
+        bucket = self._inflight_tasks.setdefault(key, {})
+        bucket[task_key] = {
+            "label": str(label or task_key).strip(),
+            "kind": str(kind or "task").strip(),
+            "started_at": time.time(),
+        }
+
+    def _end_inflight(self, scope: str, task_key: str) -> None:
+        key = str(scope or "default").strip() or "default"
+        bucket = self._inflight_tasks.get(key)
+        if not bucket:
+            return
+        bucket.pop(task_key, None)
+        if not bucket:
+            self._inflight_tasks.pop(key, None)
+
+    def _has_inflight_kind(self, scope: str, kind: str) -> bool:
+        bucket = self._prune_inflight(scope)
+        return any(str(v.get("kind") or "") == kind for v in bucket.values())
+
+    def _inflight_summary(self, scope: str) -> str:
+        bucket = self._prune_inflight(scope)
+        if not bucket:
+            return ""
+        now = time.time()
+        parts: list[str] = []
+        for item in bucket.values():
+            lbl = str(item.get("label") or "").strip()
+            if not lbl:
+                continue
+            elapsed = max(1, int(now - float(item.get("started_at") or now)))
+            parts.append(f"{lbl}（已进行 {elapsed} 秒）")
+        return "、".join(parts)
+
     async def _run_background_photo(
         self,
         *,
@@ -1021,8 +1107,10 @@ class SolisBridge:
         session_id: str,
         location_text: str,
         target_image_source: str = "",
+        include_self: bool | None = None,
         sdk: Any,
     ) -> None:
+        scope = str(session_id or "default")
         try:
             target_bytes = await _load_image_source_bytes(target_image_source) if target_image_source else None
             rich_intent = await self._expand_short_intent(
@@ -1041,6 +1129,7 @@ class SolisBridge:
                 scope_key=session_id or "default",
                 location_text=location_text,
                 target_image_bytes=target_bytes,
+                include_self=include_self,
             )
             if sdk is not None and session_id and rec.get("file_path"):
                 sent = await sdk.send_image(session_id, rec["file_path"])
@@ -1066,6 +1155,8 @@ class SolisBridge:
                     )
         except Exception as exc:
             self._log(f"后台拍照任务失败：{exc}")
+        finally:
+            self._end_inflight(scope, f"photo:{mode}")
 
     async def _run_background_try_image(
         self,
@@ -1142,6 +1233,8 @@ class SolisBridge:
                     )
         except Exception as exc:
             self._log(f"后台来图试穿任务失败：{exc}")
+        finally:
+            self._end_inflight(str(session_id or "default"), "try_image")
 
     async def _on_service_event(self, topic: str, payload: dict[str, Any]) -> None:
         """Forward wardrobe domain events onto SOLIS EventBus for future economy extensions."""
